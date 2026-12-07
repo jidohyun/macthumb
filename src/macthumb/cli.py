@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from importlib.metadata import version
 
@@ -27,7 +28,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         from macthumb.link import pair as pair_phone
 
-        print(asyncio.run(pair_phone(args.udid)))
+        try:
+            print(asyncio.run(pair_phone(args.udid)))
+        except KeyboardInterrupt:
+            print("Pairing stopped.", file=sys.stderr)
+            return 130
         return 0
 
     from agent_iphone.backend import CoreDeviceBackend

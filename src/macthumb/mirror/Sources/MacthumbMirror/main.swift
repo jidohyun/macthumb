@@ -624,10 +624,6 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             phone.screenImage = image
-            if phoneLink != nil, phone.cover != nil {
-                phone.cover = nil
-                render()
-            }
             shell.bar.shotButton.isEnabled = true
         case "phone":
             let next = message["link"] as? String
@@ -638,11 +634,8 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     : (localized("아이폰 연결이 끊겼어요", "iPhone disconnected"), phoneLink == "wifi"
                         ? localized("같은 Wi-Fi에 다시 연결하거나 USB로 꽂아 주세요", "Bring it back to this Wi-Fi or plug it in with USB")
                         : localized("USB를 다시 꽂아 주세요", "Plug it back in with USB"))
-            } else if phoneLink == nil {
-                phone.cover = (
-                    phone.screenImage == nil ? localized("연결하는 중", "Connecting") : localized("다시 연결하는 중", "Reconnecting"),
-                    localized("잠시만 기다려 주세요", "Just a moment")
-                )
+            } else {
+                phone.cover = nil
             }
             phoneLink = next
             if next == nil, mode == .working { mode = .idle } else { render() }
@@ -677,9 +670,6 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if phoneLink == nil {
             word = localized("연결 끊김", "Disconnected")
-            color = Mode.idle.color
-        } else if phone.cover != nil {
-            word = localized("연결하는 중", "Connecting")
             color = Mode.idle.color
         }
         if let phoneLink {

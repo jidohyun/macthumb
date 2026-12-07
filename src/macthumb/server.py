@@ -85,15 +85,15 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
 
     failing = False
 
-    async def look(link: Link) -> Route | None:
+    async def look(link: Link, current: Route | None) -> Route | None:
         nonlocal failing
         try:
             route = await link.find()
         except Exception:
             if not failing:
-                log.warning("could not look for the phone; retrying", exc_info=True)
+                log.warning("could not look for the phone; keeping the current connection", exc_info=True)
             failing = True
-            return None
+            return current
         failing = False
         return route
 
@@ -103,7 +103,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
     async def follow_phone(link: Link, current: Route | None) -> None:
         while True:
             await asyncio.sleep(PHONE_POLL)
-            route = await look(link)
+            route = await look(link, current)
             if route != current:
                 await switch(route)
                 current = route
@@ -115,7 +115,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
     async def lifespan(_: MCPServer) -> AsyncIterator[None]:
         following = None
         if link is not None:
-            route = await look(link)
+            route = await look(link, None)
             await switch(route)
             following = asyncio.ensure_future(follow_phone(link, route))
         await mirror.start(lambda: capture_jpeg(service, MIRROR_FRAME_SCALE))

@@ -150,8 +150,10 @@ async def test_phone_link_prefers_usb_and_rides_out_one_missed_wifi_browse(monke
     seen = [await link.find()]
     shown["usb"] = []
     seen.append(await link.find())
+    advertised[0].addresses.reverse()
+    seen.append(await link.find())
     shown["wifi"] = []
     seen += [await link.find(), await link.find()]
 
-    assert seen == [Route("usb", "phone"), Route("wifi", "phone", "10.0.0.7", 49152),
+    assert seen == [Route("usb", "phone"), Route("wifi", "phone", "10.0.0.7", 49152), Route("wifi", "phone", "10.0.0.7", 49152),
                     Route("wifi", "phone", "10.0.0.7", 49152), None]

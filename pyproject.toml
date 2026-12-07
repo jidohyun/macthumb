@@ -10,6 +10,7 @@ dependencies = [
     "agent-iphone>=0.2.0,<0.3",
     "mcp>=2.3,<3",
     "pillow>=10",
+    "pymobiledevice3>=11.70,<12",
 ]
 
 [project.scripts]

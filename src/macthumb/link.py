@@ -14,7 +14,7 @@ from typing import Literal, Protocol
 
 from agent_iphone.backend import DEFAULT_WIFI_PORT, CoreDeviceBackend, pair_wifi
 from pymobiledevice3 import usbmux
-from pymobiledevice3.bonjour import ServiceInstance, iter_browse_remotepairing
+from pymobiledevice3.bonjour import Address, ServiceInstance, iter_browse_remotepairing
 from pymobiledevice3.exceptions import ConnectionFailedToUsbmuxdError
 from pymobiledevice3.pair_records import iter_remote_pair_records_by_identifier
 from pymobiledevice3.remote.siphash import validate_auth_tag
@@ -83,12 +83,23 @@ class PhoneLink:
         try:
             async for answer in answers:
                 udid = _paired_udid(answer, alt_irks)
-                if udid is not None and answer.addresses:
-                    ipv4 = [a for a in answer.addresses if ":" not in a.ip]
-                    return Route("wifi", udid, (ipv4 or answer.addresses)[0].full_ip, answer.port)
+                if udid is None or not answer.addresses:
+                    continue
+                hosts = sorted(answer.addresses, key=_address_rank)
+                last = self._last
+                if last is not None and last.transport == "wifi" and last.udid == udid and any(
+                    a.full_ip == last.host for a in hosts
+                ):
+                    return last
+                return Route("wifi", udid, hosts[0].full_ip, answer.port)
         finally:
             await answers.aclose()
         return None
+
+
+def _address_rank(address: Address) -> tuple[int, str]:
+    link_local = address.ip.lower().startswith("fe80:") or address.ip.startswith("169.254.")
+    return (2 if link_local else 1 if ":" in address.ip else 0, address.ip)
 
 
 def _paired_udid(answer: ServiceInstance, alt_irks: dict[str, bytes]) -> str | None:

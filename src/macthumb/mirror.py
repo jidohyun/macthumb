@@ -31,6 +31,7 @@ CACHE_DIR = Path.home() / "Library" / "Caches" / "macthumb"
 EXECUTABLE = "MacthumbMirror"
 FRAME_INTERVAL = 0.7
 FAILED_FRAME_INTERVAL = 3.0
+CANCEL_LIMIT = 1.0
 
 DISCONNECTED = (
     "DEVICE_DISCONNECTED: the iPhone is not reachable: it is not plugged in by USB and was not found on Wi-Fi. "
@@ -111,6 +112,7 @@ class Mirror:
             watch.cancel()
             if not job.done():
                 job.cancel()
+                await asyncio.wait({job}, timeout=CANCEL_LIMIT)
         if not finished:
             raise ToolError(SWITCHING if self._switching_to else DISCONNECTED)
         return job.result()
