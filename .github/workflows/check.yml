@@ -30,3 +30,5 @@ jobs:
         run: uv run pytest
       - name: Build the mirror window
         run: swift build -c release --package-path src/macthumb/mirror
+      - name: Test the mirror window
+        run: swift test --package-path src/macthumb/mirror
