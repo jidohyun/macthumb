@@ -1,0 +1,85 @@
+# macthumb
+
+Let an AI agent see and use your iPhone from your Mac.
+
+macthumb is an MCP server for a real iPhone plugged in over USB. Your agent gets a screenshot it can read, the screen's accessibility labels, and a small set of actions. No Xcode, no WebDriverAgent, no jailbreak.
+
+It is a thin layer on top of [agent-iphone](https://github.com/minpeter/agent-iphone), which does the device work over Apple's CoreDevice services.
+
+## What you need
+
+- A Mac with Apple silicon and [uv](https://docs.astral.sh/uv/)
+- An iPhone on iOS 27 or later with Developer Mode on, connected by USB, unlocked and trusted
+
+Check the phone first:
+
+```sh
+uvx agent-iphone doctor
+```
+
+## Tools
+
+By default the server can look and navigate, but not touch:
+
+| Tool | What it does |
+| --- | --- |
+| `screenshot` | The current screen as a JPEG, sized in screen points |
+| `ui_tree` | Labels and roles of the elements on screen (any language) |
+| `open_app` | Opens an app by bundle id, e.g. `com.apple.mobilenotes` |
+| `home` | Goes to the home screen |
+
+Start it with `--allow-control` to add:
+
+| Tool | What it does |
+| --- | --- |
+| `tap` | Taps at `(x, y)` in points, read straight off the screenshot |
+| `type_text` | Types into the focused field. Korean and other non-Latin text work, because the text is pasted through the iPhone pasteboard. That replaces whatever you had copied on the phone. |
+
+## Guard rails
+
+- `open_app` refuses banking, payment, wallet, authenticator and password apps. Add your own with `--block <bundle id prefix>`.
+- `tap` and `type_text` read the screen first and refuse when it shows an account, sign-in or passcode screen (for example "Sign-In & Security" or "로그인 및 보안"), or when the screen cannot be read at all.
+- Nothing is saved: screenshots go to a temporary folder and are deleted after each call.
+
+## Use it from Claude Code
+
+```sh
+claude mcp add macthumb -- uvx --from git+https://github.com/jidohyun/macthumb macthumb mcp
+```
+
+To let Claude tap and type as well:
+
+```sh
+claude mcp add macthumb -- uvx --from git+https://github.com/jidohyun/macthumb macthumb mcp --allow-control
+```
+
+## Use it from OmO
+
+Add this to `mcpServers` in `~/.omo/agent/mcp.json` and start a new session:
+
+```json
+{
+  "mcpServers": {
+    "macthumb": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/jidohyun/macthumb", "macthumb", "mcp"]
+    }
+  }
+}
+```
+
+Append `"--allow-control"` to `args` to enable `tap` and `type_text`.
+
+## Develop
+
+```sh
+uv sync --group dev
+uv run pytest
+```
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
+
+macthumb depends on agent-iphone by minpeter, which is MIT-licensed. Its notice is in [NOTICE](NOTICE).
