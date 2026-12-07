@@ -263,9 +263,12 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
         switch central.state {
         case .poweredOn:
             if record == nil { publish() }
+            if state == .off { state = .waiting }
             connect()
         case .poweredOff, .unauthorized, .unsupported:
+            // bluetoothd drops published records with the radio, so they go now and come back on power-on.
             closeChannels()
+            unpublish()
             state = .off
         default:
             break
@@ -480,12 +483,17 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
         channels.forEach { $0.close() }
     }
 
-    func stop() {
-        closeChannels()
+    private func unpublish() {
         notifications.forEach { $0.unregister() }
         notifications.removeAll()
         _ = record?.remove()
         record = nil
+    }
+
+    func stop() {
+        cancel()
+        closeChannels()
+        unpublish()
         setDiscoverable(false)
     }
 }

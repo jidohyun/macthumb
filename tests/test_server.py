@@ -191,6 +191,7 @@ class AckingWindow:
         self.mirror = mirror
         self.texts = list(texts)
         self.acks = acks
+        self.hid_error = None
         self.sent = []
         self.got_hid = asyncio.Event()
 
@@ -204,7 +205,7 @@ class AckingWindow:
         if message["type"] == "hid":
             self.got_hid.set()
             if self.acks:
-                reply = {"type": "hid-done", "id": message["id"], "error": None}
+                reply = {"type": "hid-done", "id": message["id"], "error": self.hid_error}
         elif message["type"] == "read":
             reply = {"type": "texts", "id": message["id"], "items": self.texts}
         if reply is not None:
@@ -276,3 +277,34 @@ async def test_bluetooth_tap_refused_on_a_banking_app():
     await server.call_tool("tap", {"x": 60, "y": 120})
 
     assert window.sent.count("hid") == 1
+
+
+@pytest.mark.anyio
+async def test_moving_the_phone_to_wifi_ends_a_running_call_as_reconnecting(monkeypatch):
+    monkeypatch.setattr(server_module, "PHONE_POLL", 0)
+    backend, link = StuckBackend(), FakeLink()
+    async with Client(build_server(make_service(backend), Mirror(), link)) as client:
+        running = asyncio.ensure_future(client.call_tool("screenshot", {}))
+        await asyncio.wait_for(backend.capturing.wait(), 5)
+        link.route = Route("wifi", "phone", "10.0.0.7", 49152)
+        result = await asyncio.wait_for(running, 5)
+
+    assert "PHONE_RECONNECTING" in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_typing_needs_the_keyboard_language_until_it_is_known():
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror)
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    server = build_server(make_service(MockPhoneBackend()), mirror)
+
+    with pytest.raises(ToolError, match="KEYBOARD_LANGUAGE_UNKNOWN"):
+        await server.call_tool("type_text", {"text": "hi"})
+    await server.call_tool("type_text", {"text": "hi", "keyboard": "en"})
+    assert mirror.korean is False
+    window.hid_error = "write failed"
+    with pytest.raises(ToolError, match="BLUETOOTH_ERROR"):
+        await server.call_tool("type_text", {"text": "안녕"})
+
+    assert mirror.korean is None

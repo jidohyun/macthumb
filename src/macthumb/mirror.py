@@ -39,6 +39,7 @@ FRAME_INTERVAL = 0.7
 FAILED_FRAME_INTERVAL = 3.0
 CANCEL_LIMIT = 1.0
 SIGNING_NAME = "macthumb local signing"
+SIGNING_KEYCHAIN = CACHE_DIR / "signing" / "macthumb.keychain-db"
 PERSON_INPUT_STALE = 1.0
 
 DISCONNECTED = (
@@ -46,6 +47,7 @@ DISCONNECTED = (
     "Ask the person to plug it in (or put it on this Mac's Wi-Fi if they ran `macthumb pair`). "
     "macthumb reconnects by itself, so try again once they have."
 )
+SWITCHING = "PHONE_RECONNECTING: macthumb is switching between USB and Wi-Fi to reach the iPhone. Try again now."
 
 BLUETOOTH_NOT_CONNECTED = (
     "BLUETOOTH_NOT_CONNECTED: taps and typing go over Bluetooth, and the iPhone is not connected to this Mac "
@@ -77,6 +79,7 @@ class Mirror:
         self.korean: bool | None = None
         self._target = bluetooth
         self._app_pid: int | None = None
+        self._stale_until = 0.0
         self._replies: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._last_id = 0
         self._switching = False
@@ -146,7 +149,10 @@ class Mirror:
         """Sends a tap or key the person made in the window. Pause holds back only the agent."""
         try:
             async with self._lock:
-                if time.monotonic() - received > PERSON_INPUT_STALE:
+                now = time.monotonic()
+                if received <= self._stale_until or now - received > PERSON_INPUT_STALE:
+                    # Everything queued behind a dropped key goes too, so no word arrives with a hole in it.
+                    self._stale_until = max(self._stale_until, now)
                     log.info("dropped the person's %s: the screen may have changed while it waited", message["type"])
                     return
                 if message["type"] == "tap":
@@ -159,7 +165,13 @@ class Mirror:
                     steps = hid.mac_key(code, message.get("modifiers", []))
                     switches_language = code == hid.MAC_CAPS_LOCK
                 if steps:
-                    await self.press(steps)
+                    sending = self.bluetooth == "ready"
+                    try:
+                        await self.press(steps)
+                    except BaseException:
+                        if switches_language and sending:
+                            self.korean = None
+                        raise
                     if switches_language and self.korean is not None:
                         self.korean = not self.korean
         except Exception:
@@ -367,8 +379,9 @@ async def build_app() -> Path:
 async def _sign(app: Path) -> None:
     """Signs with macthumb's own certificate so every build has the same code identity, and macOS
     asks for Bluetooth once instead of after each rebuild. Falls back to an ad-hoc signature."""
+    keychain = SIGNING_KEYCHAIN
     try:
-        identity, keychain = await _signing_identity()
+        identity = await _signing_identity()
         # codesign only finds identities in keychains on the search list, so ours joins it for this
         # call; an entry a killed run left behind is dropped first.
         others = [path for path in await _search_list() if path != str(keychain)]
@@ -378,10 +391,13 @@ async def _sign(app: Path) -> None:
         finally:
             rest = [path for path in await _search_list() if path != str(keychain)]
             await _run("security", "list-keychains", "-d", "user", "-s", *rest)
-            await _run("security", "lock-keychain", str(keychain))
     except Exception:
         log.warning("signing the mirror app ad hoc; macOS will ask for Bluetooth again after updates", exc_info=True)
         await _run("codesign", "--force", "--sign", "-", str(app))
+    finally:
+        if keychain.exists():
+            with contextlib.suppress(RuntimeError):
+                await _run("security", "lock-keychain", str(keychain))
 
 
 async def _search_list() -> list[str]:
@@ -403,11 +419,11 @@ async def _security(*commands: str) -> None:
         raise RuntimeError(f"security failed: {errors.decode(errors='replace')[-500:]}")
 
 
-async def _signing_identity() -> tuple[str, Path]:
+async def _signing_identity() -> str:
     """A self-signed code signing identity in a keychain of macthumb's own, made the first time.
     Its password lives in the login keychain, not in a file."""
-    folder = CACHE_DIR / "signing"
-    keychain = folder / "macthumb.keychain-db"
+    keychain = SIGNING_KEYCHAIN
+    folder = keychain.parent
     if not keychain.exists():
         try:
             await _make_signing_keychain(keychain)
@@ -420,7 +436,7 @@ async def _signing_identity() -> tuple[str, Path]:
     identity = next((line.split()[1] for line in found.splitlines() if SIGNING_NAME in line), None)
     if identity is None:
         raise RuntimeError(f"no {SIGNING_NAME!r} identity in {keychain}; delete {folder} to make a new one")
-    return identity, keychain
+    return identity
 
 
 async def _make_signing_keychain(keychain: Path) -> None:

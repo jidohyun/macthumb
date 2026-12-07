@@ -28,6 +28,7 @@ GUARD_MAX_ELEMENTS = 40
 MIRROR_FRAME_SCALE = 2
 PHONE_POLL = 1.0
 CLOSE_LIMIT = 5.0
+DOCK_BAND = 110
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -145,10 +146,15 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
 
     @server.tool()
     async def ui_tree(max_elements: int = 60) -> dict[str, Any]:
-        """Read the accessibility labels and roles of the foreground screen."""
+        """Read the accessibility labels and roles of the foreground screen. With `--input bt` it reads
+        the screen's text instead, each piece with its center in points."""
         async with mirror.step("ui_tree", control=False):
-            tree = await call(service.ax_elements(max_elements=max_elements))
-        elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
+            if mirror.bluetooth is None:
+                tree = await call(service.ax_elements(max_elements=max_elements))
+                elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
+            else:
+                found = (await read_screen())[:max_elements]
+                elements = [{"label": t["text"], "role": "text", "x": round(t["x"]), "y": round(t["y"])} for t in found]
         return {"count": len(elements), "elements": elements}
 
     @server.tool()
@@ -174,25 +180,35 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             mirror.screen = (await mirror.guard(capture_jpeg(service)))[1]
         return mirror.screen
 
-    blocked_names: list[str] | None = None
+    blocked: tuple[list[str], list[str]] | None = None
 
-    async def blocked_app_names() -> list[str]:
-        """Display names of the installed apps the policy blocks, looked up once over the phone link."""
-        nonlocal blocked_names
-        if blocked_names is not None:
-            return blocked_names
+    async def blocked_apps() -> tuple[list[str], list[str]]:
+        """Names of the installed apps the policy blocks, and of those in the dock, looked up once."""
+        nonlocal blocked
+        if blocked is not None:
+            return blocked
+        prefixes = tuple(prefix.lower() for prefix in service.policy.blocked_bundle_prefixes)
         try:
             listed = await call(service.list_apps())
+            layout = await call(service.home_icons())
         except ToolError:
-            log.warning("could not list the installed apps; this tap is guarded by built-in words only", exc_info=True)
-            return []
-        prefixes = tuple(prefix.lower() for prefix in service.policy.blocked_bundle_prefixes)
-        blocked_names = [
-            str(app.get("name", ""))
-            for app in listed.get("apps", [])
-            if str(app.get("bundle_id", "")).lower().startswith(prefixes)
+            log.warning("could not read the installed apps; this tap is guarded by built-in words only", exc_info=True)
+            return [], []
+        names = [str(app.get("name", "")) for app in listed.get("apps", []) if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
+        # SpringBoard lists the dock first, and dock icons have no label to read off the screen.
+        dock = [
+            str(icon.get("name") or icon.get("bundle_id"))
+            for icon in layout.get("icons", [])
+            if icon.get("page") == 1 and icon.get("parent") is None
+            and str(icon.get("bundle_id") or "").lower().startswith(prefixes)
         ]
-        return blocked_names
+        blocked = (names, dock)
+        return blocked
+
+    async def read_screen() -> list[dict[str, Any]]:
+        # Bluetooth input reads the screen as text, never through accessibility, which moves focus.
+        jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
+        return await mirror.read_text(jpeg)
 
     async def guard_screen(point: tuple[float, float] | None = None) -> None:
         texts: list[dict[str, Any]] = []
@@ -200,9 +216,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             tree = await call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))
             captions = [str(item.get("caption") or item.get("label") or "") for item in tree["elements"]]
         else:
-            # Bluetooth input reads the screen as text, never through accessibility, which moves focus.
-            jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
-            texts = await mirror.read_text(jpeg)
+            texts = await read_screen()
             captions = [str(item["text"]) for item in texts]
         if not any(captions):
             raise ToolError("SCREEN_UNREADABLE: the screen's labels could not be read, so macthumb will not act on it.")
@@ -212,13 +226,24 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 f"BLOCKED_SENSITIVE_SCREEN: {label!r} is on screen. "
                 "macthumb does not tap or type on account, sign-in or passcode screens."
             )
-        if point is not None and texts:
-            app = blocked_app_at(texts, point[0], point[1], await blocked_app_names())
-            if app is not None:
-                raise ToolError(
-                    f"BLOCKED_SENSITIVE_APP: the tap would land on {app!r}. "
-                    "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
-                )
+        if mirror.bluetooth is None:
+            return
+        names, dock = await blocked_apps()
+        if point is None:
+            shown = {name.strip().lower() for name in names}
+            found = next((str(t["text"]) for t in texts if str(t["text"]).strip().lower() in shown), None)
+            where = f"{found!r} is on screen"
+        else:
+            found = blocked_app_at(texts, point[0], point[1], names)
+            where = f"the tap would land on {found!r}"
+            if found is None and dock and mirror.screen and point[1] > mirror.screen[1] - DOCK_BAND:
+                found = dock[0]
+                where = f"the tap is in the dock, which holds {found!r}"
+        if found is not None:
+            raise ToolError(
+                f"BLOCKED_SENSITIVE_APP: {where}. "
+                "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
+            )
 
     @server.tool()
     async def tap(x: float, y: float) -> dict[str, Any]:
@@ -252,8 +277,9 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             if current is None:
                 if any(ch.isalpha() for ch in text):
                     raise ToolError(
-                        "KEYBOARD_LANGUAGE_UNKNOWN: an earlier switch of the phone keyboard's language may have been "
-                        "cut off. Take a screenshot and pass keyboard='ko' or 'en' with the language it is in now."
+                        "KEYBOARD_LANGUAGE_UNKNOWN: macthumb does not know which language the phone keyboard is in "
+                        "(it is not told at the start, and a switch may have been cut off). Take a screenshot and "
+                        "pass keyboard='ko' or 'en' with the language it is in now."
                     )
                 current = False
             try:
@@ -261,10 +287,11 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             except ValueError as exc:
                 raise ToolError(f"UNSUPPORTED_TEXT: {exc}. Nothing was typed.") from exc
             await guard_screen()
+            sending = mirror.bluetooth == "ready"
             try:
                 await mirror.press(steps)
             except BaseException:
-                if any(report == hid.keyboard(hid.SPACE, hid.CONTROL) for report, _ in steps):
+                if sending and any(report == hid.keyboard(hid.SPACE, hid.CONTROL) for report, _ in steps):
                     mirror.korean = None
                 raise
             if known:
