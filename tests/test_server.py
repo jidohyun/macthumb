@@ -8,6 +8,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pymobiledevice3.bonjour import Address, ServiceInstance
 
 from macthumb import link as link_module
+from macthumb import server as server_module
 from macthumb.link import PhoneLink, Route
 from macthumb.mirror import Mirror
 from macthumb.server import build_server, make_service
@@ -112,7 +113,8 @@ class FakeLink:
 
 
 @pytest.mark.anyio
-async def test_unplugging_the_phone_ends_running_and_queued_calls_at_once():
+async def test_unplugging_the_phone_ends_running_and_queued_calls_at_once(monkeypatch):
+    monkeypatch.setattr(server_module, "PHONE_POLL", 0)
     backend, mirror, link = StuckBackend(), SecondCallMirror(), FakeLink()
     async with Client(build_server(make_service(backend), mirror, link)) as client:
         running = asyncio.ensure_future(client.call_tool("screenshot", {}))
@@ -127,8 +129,11 @@ async def test_unplugging_the_phone_ends_running_and_queued_calls_at_once():
 
 
 @pytest.mark.anyio
-async def test_phone_link_prefers_usb_and_rides_out_one_missed_wifi_browse(monkeypatch):
-    usb = [SimpleNamespace(serial="phone", is_usb=True, matches_udid=lambda udid: udid == "phone")]
+async def test_phone_link_keeps_its_phone_prefers_usb_and_rides_out_one_missed_wifi_browse(monkeypatch):
+    def device(serial):
+        return SimpleNamespace(serial=serial, is_usb=True, matches_udid=lambda udid: udid == serial)
+
+    usb = [device("phone")]
     advertised = [ServiceInstance("p", None, 49152, [Address("fe80::1", "en0"), Address("10.0.0.7", "en0")],
                                   {"identifier": "x", "authTag": "y"})]
     shown = {"usb": usb, "wifi": advertised}
@@ -148,6 +153,8 @@ async def test_phone_link_prefers_usb_and_rides_out_one_missed_wifi_browse(monke
     link = PhoneLink(CoreDeviceBackend())
 
     seen = [await link.find()]
+    shown["usb"] = [device("other"), device("phone")]
+    seen.append(await link.find())
     shown["usb"] = []
     seen.append(await link.find())
     advertised[0].addresses.reverse()
@@ -155,5 +162,5 @@ async def test_phone_link_prefers_usb_and_rides_out_one_missed_wifi_browse(monke
     shown["wifi"] = []
     seen += [await link.find(), await link.find()]
 
-    assert seen == [Route("usb", "phone"), Route("wifi", "phone", "10.0.0.7", 49152), Route("wifi", "phone", "10.0.0.7", 49152),
+    assert seen == [Route("usb", "phone"), Route("usb", "phone"), Route("wifi", "phone", "10.0.0.7", 49152), Route("wifi", "phone", "10.0.0.7", 49152),
                     Route("wifi", "phone", "10.0.0.7", 49152), None]

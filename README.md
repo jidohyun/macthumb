@@ -9,7 +9,7 @@ It is a thin layer on top of [agent-iphone](https://github.com/minpeter/agent-ip
 ## What you need
 
 - A Mac with Apple silicon and [uv](https://docs.astral.sh/uv/)
-- An iPhone on iOS 27 or later with Developer Mode on, unlocked and trusted, connected by USB or [paired for Wi-Fi](#over-wi-fi)
+- An iPhone on iOS 27 or later with Developer Mode on, unlocked and trusted, connected by USB or [paired for Wi-Fi](#over-wi-fi-experimental)
 
 Check the phone first:
 
@@ -17,9 +17,9 @@ Check the phone first:
 uvx agent-iphone doctor
 ```
 
-## Over Wi-Fi
+## Over Wi-Fi (experimental)
 
-Pair once, and macthumb also finds the phone when it is not plugged in:
+Not yet tried on a real phone. Pair once, and macthumb also finds the phone when it is not plugged in:
 
 ```sh
 uvx --from git+https://github.com/jidohyun/macthumb macthumb pair

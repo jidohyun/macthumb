@@ -7,6 +7,7 @@ the pairing record by the tag the phone advertises, so a new address is picked u
 
 from __future__ import annotations
 
+import logging
 import platform
 import sys
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from pymobiledevice3.remote.siphash import validate_auth_tag
 from pymobiledevice3.remote.tunnel_service import PEER_ALT_IRK_KEY, PairableHostInfo, serve_pairable_host
 
 WIFI_BROWSE_SECONDS = 2.0
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,9 @@ class PhoneLink:
             return self._last
         self._missed_once = False
         self._last = route
+        # The first phone found is the one this session controls, even if another shows up later.
+        if route is not None:
+            self._udid = route.udid
         return route
 
     def use(self, route: Route) -> None:
@@ -92,6 +98,8 @@ class PhoneLink:
                 ):
                     return last
                 return Route("wifi", udid, hosts[0].full_ip, answer.port)
+        except OSError:
+            log.debug("Bonjour browse failed; treating the phone as not on Wi-Fi", exc_info=True)
         finally:
             await answers.aclose()
         return None
@@ -116,6 +124,8 @@ async def pair(udid: str | None) -> str:
     if usb is not None:
         result = await pair_wifi(udid=usb.udid)
         return f"Paired over USB with {result['udid']}. Unplug it: macthumb now finds it on Wi-Fi."
+    if udid is not None:
+        raise SystemExit(f"iPhone {udid} is not on USB. Plug it in, or leave out --udid to pair from the phone.")
 
     def show_code(code: str) -> None:
         print(f"\n  Enter this code on the iPhone: {code}\n", flush=True)
