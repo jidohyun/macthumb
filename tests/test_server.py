@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from agent_iphone.backend import CoreDeviceBackend, MockPhoneBackend
+from agent_iphone.backend import CoreDeviceBackend, MockPhoneBackend, parse_icon_state
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from pymobiledevice3.bonjour import Address, ServiceInstance
@@ -308,3 +308,34 @@ async def test_typing_needs_the_keyboard_language_until_it_is_known():
         await server.call_tool("type_text", {"text": "안녕"})
 
     assert mirror.korean is None
+
+
+class HomeScreenBackend(MockPhoneBackend):
+    # SpringBoard's icon state lists the dock first, then the home screen pages.
+    state = [
+        [{"bundleIdentifier": "com.kakaobank.channel", "displayName": "카카오뱅크"}],
+        [{"bundleIdentifier": f"com.example.app{i}", "displayName": f"앱{i}"} for i in range(4)],
+    ]
+
+    async def list_apps(self, **_):
+        return [{"bundle_id": icon["bundleIdentifier"], "name": icon["displayName"]} for page in self.state for icon in page]
+
+    async def get_home_icons(self):
+        return {"pages": len(self.state), "icons": parse_icon_state(self.state)}
+
+
+@pytest.mark.anyio
+async def test_bluetooth_tap_in_the_dock_refused_on_the_home_screen_when_it_holds_a_bank():
+    home = [{"text": f"앱{i}", "x": 50 + 80 * i, "y": 100} for i in range(4)]
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror, home)
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    server = build_server(make_service(HomeScreenBackend()), mirror)
+    dock_tap = {"x": 60, "y": 800}
+
+    with pytest.raises(ToolError, match="in the dock"):
+        await server.call_tool("tap", dock_tap)
+    window.texts = [{"text": "메모", "x": 20, "y": 20}]
+    await server.call_tool("tap", dock_tap)
+
+    assert window.sent.count("hid") == 1

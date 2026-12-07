@@ -51,13 +51,17 @@ SENSITIVE_APP_WORDS: tuple[str, ...] = (
 TAP_REACH = 60.0
 
 
-def blocked_app_at(texts: Iterable[dict[str, Any]], x: float, y: float, names: Iterable[str]) -> str | None:
-    """The text of a blocked app's name within TAP_REACH points of (x, y), if there is one."""
+def blocked_app_text(texts: Iterable[dict[str, Any]], names: Iterable[str]) -> str | None:
+    """The first text that is a blocked app's name or has one of SENSITIVE_APP_WORDS, if any."""
     exact = {name.strip().lower() for name in names}
     for item in texts:
-        if math.hypot(float(item["x"]) - x, float(item["y"]) - y) > TAP_REACH:
-            continue
         lowered = str(item["text"]).strip().lower()
         if lowered in exact or any(word in lowered for word in SENSITIVE_APP_WORDS):
             return str(item["text"])
     return None
+
+
+def blocked_app_at(texts: Iterable[dict[str, Any]], x: float, y: float, names: Iterable[str]) -> str | None:
+    """The text of a blocked app's name within TAP_REACH points of (x, y), if there is one."""
+    near = [item for item in texts if math.hypot(float(item["x"]) - x, float(item["y"]) - y) <= TAP_REACH]
+    return blocked_app_text(near, names)

@@ -20,7 +20,7 @@ from PIL import Image as PILImage
 from macthumb import hid
 from macthumb.link import Link, Route
 from macthumb.mirror import Mirror
-from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_at, sensitive_label
+from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_at, blocked_app_text, sensitive_label
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ MIRROR_FRAME_SCALE = 2
 PHONE_POLL = 1.0
 CLOSE_LIMIT = 5.0
 DOCK_BAND = 110
+HOME_SCREEN_NAMES = 4
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -180,10 +181,10 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             mirror.screen = (await mirror.guard(capture_jpeg(service)))[1]
         return mirror.screen
 
-    blocked: tuple[list[str], list[str]] | None = None
+    blocked: tuple[list[str], list[str], set[str]] | None = None
 
-    async def blocked_apps() -> tuple[list[str], list[str]]:
-        """Names of the installed apps the policy blocks, and of those in the dock, looked up once."""
+    async def blocked_apps() -> tuple[list[str], list[str], set[str]]:
+        """Names of the installed apps the policy blocks, of those in the dock, and of every installed app."""
         nonlocal blocked
         if blocked is not None:
             return blocked
@@ -193,8 +194,10 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             layout = await call(service.home_icons())
         except ToolError:
             log.warning("could not read the installed apps; this tap is guarded by built-in words only", exc_info=True)
-            return [], []
-        names = [str(app.get("name", "")) for app in listed.get("apps", []) if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
+            return [], [], set()
+        apps = listed.get("apps", [])
+        names = [str(app.get("name", "")) for app in apps if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
+        installed = {str(app.get("name", "")).strip().lower() for app in apps if app.get("name")}
         # SpringBoard lists the dock first, and dock icons have no label to read off the screen.
         dock = [
             str(icon.get("name") or icon.get("bundle_id"))
@@ -202,7 +205,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             if icon.get("page") == 1 and icon.get("parent") is None
             and str(icon.get("bundle_id") or "").lower().startswith(prefixes)
         ]
-        blocked = (names, dock)
+        blocked = (names, dock, installed)
         return blocked
 
     async def read_screen() -> list[dict[str, Any]]:
@@ -228,15 +231,16 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             )
         if mirror.bluetooth is None:
             return
-        names, dock = await blocked_apps()
+        names, dock, installed = await blocked_apps()
         if point is None:
-            shown = {name.strip().lower() for name in names}
-            found = next((str(t["text"]) for t in texts if str(t["text"]).strip().lower() in shown), None)
+            found = blocked_app_text(texts, names)
             where = f"{found!r} is on screen"
         else:
             found = blocked_app_at(texts, point[0], point[1], names)
             where = f"the tap would land on {found!r}"
-            if found is None and dock and mirror.screen and point[1] > mirror.screen[1] - DOCK_BAND:
+            # Only the home screen has a dock: it is the screen where several app names can be read.
+            home = sum(str(t["text"]).strip().lower() in installed for t in texts) >= HOME_SCREEN_NAMES
+            if found is None and dock and home and mirror.screen and point[1] > mirror.screen[1] - DOCK_BAND:
                 found = dock[0]
                 where = f"the tap is in the dock, which holds {found!r}"
         if found is not None:

@@ -267,6 +267,7 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
             connect()
         case .poweredOff, .unauthorized, .unsupported:
             // bluetoothd drops published records with the radio, so they go now and come back on power-on.
+            paging = false
             closeChannels()
             unpublish()
             state = .off
