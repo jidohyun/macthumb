@@ -34,6 +34,10 @@ uvx agent-iphone doctor
 - `tap` and `type_text` read the screen first and refuse when it shows an account, sign-in or passcode screen (for example "Sign-In & Security" or "로그인 및 보안"), or when the screen cannot be read at all.
 - Nothing is saved: screenshots go to a temporary folder and are deleted after each call.
 
+## The mirror window
+
+While the MCP server runs, macthumb also opens a small window in your Dock that shows the phone screen as the agent sees it, a circle where it taps, a bubble with what it types, and one line saying what it is doing now. You never have to type anything: the agent starts it, and it closes when the session ends. Press **Pause** (or close the window) to stop the agent, and its next tap, typing, app launch or home press is refused until you press **Resume**. The Dock icon dot is orange while the agent acts, gray while it waits, and red while paused. The window is a native Swift app built from this package the first time it is needed (about 35 seconds on an Apple silicon Mac mini, using the `swift` from the Xcode Command Line Tools, which `git` already requires), and it only talks to the server over a local Unix socket. If it cannot start, macthumb keeps working without it.
+
 ## Use it from Claude Code
 
 ```sh
