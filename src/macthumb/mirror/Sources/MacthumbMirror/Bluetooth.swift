@@ -352,11 +352,9 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
         if normalizedAddress(device.addressString) == target, state != .ready { connect() }
     }
 
+    // The Mac's own keyboard, mouse or trackpad opens these PSMs too; their channels are left alone.
     @objc private func incoming(_ note: IOBluetoothUserNotification, channel: IOBluetoothL2CAPChannel) {
-        guard normalizedAddress(channel.device?.addressString) == target else {
-            channel.close()
-            return
-        }
+        guard normalizedAddress(channel.device?.addressString) == target else { return }
         channel.setDelegate(self)
         adopt(channel)
     }

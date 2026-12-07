@@ -47,6 +47,10 @@ DISCONNECTED = (
     "Ask the person to plug it in (or put it on this Mac's Wi-Fi if they ran `macthumb pair`). "
     "macthumb reconnects by itself, so try again once they have."
 )
+WINDOW_NOT_RUNNING = (
+    "WINDOW_NOT_RUNNING: Bluetooth input runs in the macthumb window, and the window is not open. "
+    "Check the server log for why it could not start (it needs the Xcode Command Line Tools)."
+)
 SWITCHING = "PHONE_RECONNECTING: macthumb is switching between USB and Wi-Fi to reach the iPhone. Try again now."
 
 BLUETOOTH_NOT_CONNECTED = (
@@ -111,6 +115,8 @@ class Mirror:
             self._spawn(self._person(message, time.monotonic()))
 
     async def _request(self, message: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if self._writer is None:
+            raise ToolError(WINDOW_NOT_RUNNING)
         self._last_id += 1
         request = self._last_id
         reply = self._replies[request] = asyncio.get_running_loop().create_future()
@@ -162,8 +168,9 @@ class Mirror:
                     switches_language = False
                 else:
                     code = int(message["code"])
-                    steps = hid.mac_key(code, message.get("modifiers", []))
-                    switches_language = code == hid.MAC_CAPS_LOCK
+                    modifiers = list(message.get("modifiers", []))
+                    steps = hid.mac_key(code, modifiers)
+                    switches_language = code == hid.MAC_CAPS_LOCK or (code == hid.MAC_SPACE and modifiers == ["control"])
                 if steps:
                     sending = self.bluetooth == "ready"
                     try:
@@ -428,6 +435,10 @@ async def _signing_identity() -> str:
         try:
             await _make_signing_keychain(keychain)
         except BaseException:
+            # create-keychain also puts it on the search list; take it off before deleting it.
+            with contextlib.suppress(Exception):
+                rest = [path for path in await _search_list() if path != str(keychain)]
+                await _run("security", "list-keychains", "-d", "user", "-s", *rest)
             shutil.rmtree(folder, ignore_errors=True)
             raise
     password = (await _run("security", "find-generic-password", "-s", SIGNING_NAME, "-a", str(keychain), "-w")).strip()

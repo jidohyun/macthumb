@@ -49,6 +49,7 @@ MAC_KEYS: dict[int, int] = {
     51: 0x2A, 53: 0x29, 76: 0x28, 117: 0x4C, 123: 0x50, 124: 0x4F, 125: 0x51, 126: 0x52,
 }
 MAC_CAPS_LOCK = 57
+MAC_SPACE = 49
 
 
 def keyboard(usage: int = 0, modifiers: int = 0) -> bytes:

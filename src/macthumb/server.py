@@ -192,9 +192,10 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         try:
             listed = await call(service.list_apps())
             layout = await call(service.home_icons())
-        except ToolError:
-            log.warning("could not read the installed apps; this tap is guarded by built-in words only", exc_info=True)
-            return [], [], set()
+        except ToolError as exc:
+            raise ToolError(
+                f"SCREEN_UNREADABLE: macthumb could not read the installed apps to guard this action ({exc}). Try again."
+            ) from exc
         apps = listed.get("apps", [])
         names = [str(app.get("name", "")) for app in apps if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
         installed = {str(app.get("name", "")).strip().lower() for app in apps if app.get("name")}
@@ -291,6 +292,16 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             except ValueError as exc:
                 raise ToolError(f"UNSUPPORTED_TEXT: {exc}. Nothing was typed.") from exc
             await guard_screen()
+            names, _, _ = await blocked_apps()
+            # Typed into a search field and sent with Return, a blocked app's name would open it.
+            named = blocked_app_text([{"text": text}], names)
+            if named is not None:
+                raise ToolError(
+                    f"BLOCKED_SENSITIVE_APP: the text names {named!r}. "
+                    "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
+                )
+            if keyboard is not None:
+                mirror.korean = current
             sending = mirror.bluetooth == "ready"
             try:
                 await mirror.press(steps)
