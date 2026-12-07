@@ -2,20 +2,32 @@
 
 Let an AI agent see and use your iPhone from your Mac.
 
-macthumb is an MCP server for a real iPhone plugged in over USB. Your agent gets a screenshot it can read, the screen's accessibility labels, and a small set of actions. No Xcode, no WebDriverAgent, no jailbreak.
+macthumb is an MCP server for a real iPhone, plugged in over USB or on the same Wi-Fi as your Mac. Your agent gets a screenshot it can read, the screen's accessibility labels, and a small set of actions. No Xcode, no WebDriverAgent, no jailbreak.
 
 It is a thin layer on top of [agent-iphone](https://github.com/minpeter/agent-iphone), which does the device work over Apple's CoreDevice services.
 
 ## What you need
 
 - A Mac with Apple silicon and [uv](https://docs.astral.sh/uv/)
-- An iPhone on iOS 27 or later with Developer Mode on, connected by USB, unlocked and trusted
+- An iPhone on iOS 27 or later with Developer Mode on, unlocked and trusted, connected by USB or [paired for Wi-Fi](#over-wi-fi-experimental)
 
 Check the phone first:
 
 ```sh
 uvx agent-iphone doctor
 ```
+
+## Over Wi-Fi (experimental)
+
+Not yet tried on a real phone. Pair once, and macthumb also finds the phone when it is not plugged in:
+
+```sh
+uvx --from git+https://github.com/jidohyun/macthumb macthumb pair
+```
+
+With the phone on USB this pairs right away. Without USB (iOS 27 or later) it shows a 6-digit code: on the iPhone open Settings > Developer > Paired Macs, tap your Mac under "Other Devices" and enter the code. Both must be on the same Wi-Fi. macthumb then uses USB whenever the phone is plugged in and Wi-Fi otherwise, and looks the phone up over Bonjour each time, so a new IP address is fine.
+
+If the phone is unplugged or leaves the Wi-Fi, every tool fails at once with `DEVICE_DISCONNECTED`, including a call that was already running, and the mirror window says so. Plug it back in (or come back to the Wi-Fi) and macthumb reconnects by itself.
 
 ## Tools
 

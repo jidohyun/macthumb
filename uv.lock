@@ -1098,6 +1098,7 @@ dependencies = [
     { name = "agent-iphone" },
     { name = "mcp" },
     { name = "pillow" },
+    { name = "pymobiledevice3" },
 ]
 
 [package.dev-dependencies]
@@ -1110,6 +1111,7 @@ requires-dist = [
     { name = "agent-iphone", specifier = ">=0.2.0,<0.3" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "pillow", specifier = ">=10" },
+    { name = "pymobiledevice3", specifier = ">=11.70,<12" },
 ]
 
 [package.metadata.requires-dev]

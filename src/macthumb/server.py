@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import io
+import logging
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Iterable
 from contextlib import asynccontextmanager
@@ -14,11 +17,16 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PILImage
 
+from macthumb.link import Link, Route
 from macthumb.mirror import Mirror
 from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, sensitive_label
 
+log = logging.getLogger(__name__)
+
 GUARD_MAX_ELEMENTS = 40
 MIRROR_FRAME_SCALE = 2
+PHONE_POLL = 1.0
+CLOSE_LIMIT = 5.0
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -45,6 +53,8 @@ async def _call(step: Awaitable[T]) -> T:
         return await step
     except ControlPolicyError as exc:
         raise ToolError(f"{exc.code}: {exc.message}") from exc
+    except Exception as exc:
+        raise ToolError(f"PHONE_ERROR: {exc}") from exc
 
 
 async def capture_jpeg(service: PhoneAgentService, scale: int = 1) -> tuple[bytes, tuple[int, int]]:
@@ -62,15 +72,64 @@ async def capture_jpeg(service: PhoneAgentService, scale: int = 1) -> tuple[byte
     return jpeg.getvalue(), points
 
 
-def build_server(service: PhoneAgentService, mirror: Mirror | None = None) -> MCPServer:
+def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link: Link | None = None) -> MCPServer:
     mirror = mirror or Mirror()
+
+    async def reconnect(route: Route | None) -> None:
+        try:
+            await asyncio.wait_for(service.close(), CLOSE_LIMIT)
+        except Exception:
+            log.warning("could not close the old connection to the phone", exc_info=True)
+        if link is not None and route is not None:
+            link.use(route)
+
+    failing = False
+
+    async def look(link: Link, current: Route | None) -> Route | None:
+        nonlocal failing
+        try:
+            route = await link.find()
+        except Exception:
+            if not failing:
+                log.warning("could not look for the phone; keeping the current connection", exc_info=True)
+            failing = True
+            return current
+        failing = False
+        return route
+
+    async def switch(route: Route | None) -> None:
+        await mirror.relink(route.transport if route else None, lambda: reconnect(route))
+
+    async def follow_phone(link: Link, current: Route | None) -> None:
+        while True:
+            await asyncio.sleep(PHONE_POLL)
+            route = await look(link, current)
+            if route != current:
+                try:
+                    await switch(route)
+                except Exception:
+                    log.warning("could not switch the connection to the phone; trying again", exc_info=True)
+                    continue
+                current = route
+
+    async def call(step: Awaitable[T]) -> T:
+        return await mirror.guard(_call(step))
 
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[None]:
+        following = None
+        if link is not None:
+            route = await look(link, None)
+            await switch(route)
+            following = asyncio.ensure_future(follow_phone(link, route))
         await mirror.start(lambda: capture_jpeg(service, MIRROR_FRAME_SCALE))
         try:
             yield
         finally:
+            if following is not None:
+                following.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await following
             await mirror.close()
             await service.close()
 
@@ -80,14 +139,14 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None) -> MC
     async def screenshot() -> list[Image | str]:
         """Capture the iPhone screen as a JPEG sized in screen points."""
         async with mirror.step("screenshot", control=False):
-            jpeg, size = await capture_jpeg(service)
+            jpeg, size = await mirror.guard(capture_jpeg(service))
         return [Image(data=jpeg, format="jpeg"), f"{size[0]}x{size[1]} points"]
 
     @server.tool()
     async def ui_tree(max_elements: int = 60) -> dict[str, Any]:
         """Read the accessibility labels and roles of the foreground screen."""
         async with mirror.step("ui_tree", control=False):
-            tree = await _call(service.ax_elements(max_elements=max_elements))
+            tree = await call(service.ax_elements(max_elements=max_elements))
         elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
         return {"count": len(elements), "elements": elements}
 
@@ -96,18 +155,18 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None) -> MC
         """Open an app by bundle id, e.g. com.apple.mobilenotes. Banking, payment, wallet,
         authenticator and password apps are refused."""
         async with mirror.step("open_app", control=True, bundle_id=bundle_id):
-            await _call(service.act("launch_app", bundle_id=bundle_id))
+            await call(service.act("launch_app", bundle_id=bundle_id))
         return {"opened": bundle_id}
 
     @server.tool()
     async def home() -> dict[str, Any]:
         """Go to the home screen."""
         async with mirror.step("home", control=True):
-            await _call(service.act("home"))
+            await call(service.act("home"))
         return {"pressed": "home"}
 
     async def guard_screen() -> None:
-        tree = await _call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))
+        tree = await call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))
         captions = [str(item.get("caption") or item.get("label") or "") for item in tree["elements"]]
         if not any(captions):
             raise ToolError("SCREEN_UNREADABLE: the screen's labels could not be read, so macthumb will not act on it.")
@@ -123,7 +182,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None) -> MC
         """Tap at (x, y) in screen points, measured on the latest screenshot image."""
         async with mirror.step("tap", control=True, x=x, y=y):
             await guard_screen()
-            await _call(service.act("tap", x=x, y=y, coord_space="point"))
+            await call(service.act("tap", x=x, y=y, coord_space="point"))
         return {"tapped": {"x": x, "y": y}}
 
     @server.tool()
@@ -132,7 +191,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None) -> MC
         the iPhone pasteboard, which it replaces."""
         async with mirror.step("type_text", control=True, text=text):
             await guard_screen()
-            await _call(service.act("type_text", text=text))
+            await call(service.act("type_text", text=text))
         return {"typed_chars": len(text)}
 
     return server
