@@ -1,0 +1,29 @@
+[project]
+name = "macthumb"
+version = "0.1.0"
+description = "Let AI agents see and use your iPhone from a Mac, over MCP."
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "agent-iphone>=0.2.0,<0.3",
+    "mcp>=2.3,<3",
+    "pillow>=10",
+]
+
+[project.scripts]
+macthumb = "macthumb.cli:main"
+
+[project.urls]
+Repository = "https://github.com/jidohyun/macthumb"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
