@@ -14,9 +14,11 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PILImage
 
+from macthumb.mirror import Mirror
 from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, sensitive_label
 
 GUARD_MAX_ELEMENTS = 40
+MIRROR_FRAME_SCALE = 2
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -45,12 +47,31 @@ async def _call(step: Awaitable[T]) -> T:
         raise ToolError(f"{exc.code}: {exc.message}") from exc
 
 
-def build_server(service: PhoneAgentService) -> MCPServer:
+async def capture_jpeg(service: PhoneAgentService, scale: int = 1) -> tuple[bytes, tuple[int, int]]:
+    """Capture the screen as a JPEG `scale` pixels per point; returns it with the size in points."""
+    with tempfile.TemporaryDirectory(prefix="macthumb-") as tmp:
+        observation = await _call(
+            service.observe(output_path=Path(tmp) / "frame.png", elements_mode="none", include_diff=False)
+        )
+        geometry = observation["geometry"]
+        points = (geometry["point_width"], geometry["point_height"])
+        with PILImage.open(observation["screenshot_path"]) as frame:
+            image = frame.convert("RGB").resize((points[0] * scale, points[1] * scale), PILImage.Resampling.LANCZOS)
+    jpeg = io.BytesIO()
+    image.save(jpeg, format="JPEG", quality=82)
+    return jpeg.getvalue(), points
+
+
+def build_server(service: PhoneAgentService, mirror: Mirror | None = None) -> MCPServer:
+    mirror = mirror or Mirror()
+
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[None]:
+        await mirror.start(lambda: capture_jpeg(service, MIRROR_FRAME_SCALE))
         try:
             yield
         finally:
+            await mirror.close()
             await service.close()
 
     server = MCPServer("macthumb", instructions=INSTRUCTIONS, lifespan=lifespan)
@@ -58,22 +79,15 @@ def build_server(service: PhoneAgentService) -> MCPServer:
     @server.tool(structured_output=False)
     async def screenshot() -> list[Image | str]:
         """Capture the iPhone screen as a JPEG sized in screen points."""
-        with tempfile.TemporaryDirectory(prefix="macthumb-") as tmp:
-            observation = await _call(
-                service.observe(output_path=Path(tmp) / "frame.png", elements_mode="none", include_diff=False)
-            )
-            geometry = observation["geometry"]
-            size = (geometry["point_width"], geometry["point_height"])
-            with PILImage.open(observation["screenshot_path"]) as frame:
-                points = frame.convert("RGB").resize(size, PILImage.Resampling.LANCZOS)
-        jpeg = io.BytesIO()
-        points.save(jpeg, format="JPEG", quality=82)
-        return [Image(data=jpeg.getvalue(), format="jpeg"), f"{size[0]}x{size[1]} points"]
+        async with mirror.step("screenshot", control=False):
+            jpeg, size = await capture_jpeg(service)
+        return [Image(data=jpeg, format="jpeg"), f"{size[0]}x{size[1]} points"]
 
     @server.tool()
     async def ui_tree(max_elements: int = 60) -> dict[str, Any]:
         """Read the accessibility labels and roles of the foreground screen."""
-        tree = await _call(service.ax_elements(max_elements=max_elements))
+        async with mirror.step("ui_tree", control=False):
+            tree = await _call(service.ax_elements(max_elements=max_elements))
         elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
         return {"count": len(elements), "elements": elements}
 
@@ -81,13 +95,15 @@ def build_server(service: PhoneAgentService) -> MCPServer:
     async def open_app(bundle_id: str) -> dict[str, Any]:
         """Open an app by bundle id, e.g. com.apple.mobilenotes. Banking, payment, wallet,
         authenticator and password apps are refused."""
-        await _call(service.act("launch_app", bundle_id=bundle_id))
+        async with mirror.step("open_app", control=True, bundle_id=bundle_id):
+            await _call(service.act("launch_app", bundle_id=bundle_id))
         return {"opened": bundle_id}
 
     @server.tool()
     async def home() -> dict[str, Any]:
         """Go to the home screen."""
-        await _call(service.act("home"))
+        async with mirror.step("home", control=True):
+            await _call(service.act("home"))
         return {"pressed": "home"}
 
     async def guard_screen() -> None:
@@ -105,16 +121,18 @@ def build_server(service: PhoneAgentService) -> MCPServer:
     @server.tool()
     async def tap(x: float, y: float) -> dict[str, Any]:
         """Tap at (x, y) in screen points, measured on the latest screenshot image."""
-        await guard_screen()
-        await _call(service.act("tap", x=x, y=y, coord_space="point"))
+        async with mirror.step("tap", control=True, x=x, y=y):
+            await guard_screen()
+            await _call(service.act("tap", x=x, y=y, coord_space="point"))
         return {"tapped": {"x": x, "y": y}}
 
     @server.tool()
     async def type_text(text: str) -> dict[str, Any]:
         """Type text into the focused field. Any language works: the text is pasted through
         the iPhone pasteboard, which it replaces."""
-        await guard_screen()
-        await _call(service.act("type_text", text=text))
+        async with mirror.step("type_text", control=True, text=text):
+            await guard_screen()
+            await _call(service.act("type_text", text=text))
         return {"typed_chars": len(text)}
 
     return server

@@ -1,7 +1,9 @@
 import pytest
 from agent_iphone.backend import MockPhoneBackend
+from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 
+from macthumb.mirror import Mirror
 from macthumb.server import build_server, make_service
 
 
@@ -36,3 +38,32 @@ async def test_tap_refused_on_account_screen():
     with pytest.raises(ToolError, match="BLOCKED_SENSITIVE_SCREEN"):
         await server.call_tool("tap", {"x": 100, "y": 200})
     assert backend.actions == []
+
+
+@pytest.mark.anyio
+async def test_tap_refused_while_paused_in_window():
+    backend = MockPhoneBackend()
+    mirror = Mirror()
+    server = build_server(make_service(backend), mirror)
+
+    mirror.handle({"type": "pause"})
+    with pytest.raises(ToolError, match="PAUSED_BY_HUMAN"):
+        await server.call_tool("tap", {"x": 100, "y": 200})
+    assert backend.actions == []
+
+    mirror.handle({"type": "resume"})
+    await server.call_tool("tap", {"x": 100, "y": 200})
+    assert [a["action"] for a in backend.actions] == ["tap"]
+
+
+@pytest.mark.anyio
+async def test_server_works_when_window_cannot_start():
+    async def no_window():
+        raise RuntimeError("swift was not found")
+
+    backend = MockPhoneBackend()
+    async with Client(build_server(make_service(backend), Mirror(app=no_window))) as client:
+        result = await client.call_tool("tap", {"x": 100, "y": 200})
+
+    assert not result.is_error
+    assert [a["action"] for a in backend.actions] == ["tap"]

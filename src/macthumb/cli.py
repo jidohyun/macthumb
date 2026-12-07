@@ -22,8 +22,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from agent_iphone.backend import CoreDeviceBackend
 
+    from macthumb.mirror import Mirror, build_app
     from macthumb.server import build_server, make_service
 
     service = make_service(CoreDeviceBackend(udid=args.udid), extra_blocked=args.block)
-    build_server(service).run()
+    build_server(service, Mirror(app=build_app)).run()
     return 0
