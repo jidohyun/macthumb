@@ -46,30 +46,37 @@ def sensitive_label(captions: Iterable[str]) -> str | None:
 SENSITIVE_APP_WORDS: tuple[str, ...] = (
     "은행", "뱅크", "뱅킹", "bank", "페이", "pay", "증권", "카드", "토스", "toss", "wallet", "지갑",
     "authenticator", "인증", "password", "암호", "coinbase", "binance", "업비트",
+    "authy", "bitwarden", "1password", "lastpass", "metamask", "하나원큐", "신한 sol", "kb스타",
 )
 
 
 def blocked_app_text(texts: Iterable[dict[str, Any]], names: Iterable[str]) -> str | None:
-    """The first text that is a blocked app's name or has one of SENSITIVE_APP_WORDS, if any."""
-    exact = {name.strip().lower() for name in names}
+    """The first text holding a blocked app's name (two letters or more) or one of SENSITIVE_APP_WORDS:
+    a banner "하나원큐 · 입금" or a dialog "Open in 'Authy'?" counts as much as an icon label."""
+    words = [name.strip().lower() for name in names if len(name.strip()) >= 2] + list(SENSITIVE_APP_WORDS)
     for item in texts:
         lowered = str(item["text"]).strip().lower()
-        if lowered in exact or any(word in lowered for word in SENSITIVE_APP_WORDS):
+        if any(word in lowered for word in words):
             return str(item["text"])
     return None
 
 
 # Screens where a tap or a Return opens another app. With Bluetooth input the agent moves between
 # apps only through open_app, which checks the bundle id, so it does not act on these.
+# A dialog asking to leave for another app ("Open in “Authy”?", "‘우리WON’에서 열겠습니까?").
+OPEN_ELSEWHERE_LABELS: tuple[str, ...] = ("에서 열기", "에서 열겠습니까", "open in", "open this page in")
 SEARCH_SCREEN_LABELS: tuple[str, ...] = ("Siri 제안", "Siri 추천", "Siri Suggestions", "앱 보관함", "App Library")
 HOME_SCREEN_NAMES = 4
 
 
 def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> str | None:
-    """'home screen' or 'search screen' when the text read off the screen looks like one."""
+    """What the screen is when it is one the agent must not act on: the home screen, a search screen,
+    or a prompt to open another app."""
     captions = [str(item["text"]).strip() for item in texts]
     if sum(caption.lower() in installed for caption in captions) >= HOME_SCREEN_NAMES:
         return "home screen"
     if any(label.lower() in caption.lower() for caption in captions for label in SEARCH_SCREEN_LABELS):
         return "search screen"
+    if any(label in caption.lower() for caption in captions for label in OPEN_ELSEWHERE_LABELS):
+        return "prompt to open another app"
     return None

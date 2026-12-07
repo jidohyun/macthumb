@@ -108,6 +108,8 @@ class Mirror:
             self.paused = False
         elif kind == "bluetooth" and self.bluetooth is not None:
             self.bluetooth = str(message.get("state"))
+            if self.bluetooth != "ready":
+                self.navigation_locked = True
         elif kind in ("hid-done", "texts"):
             reply = self._replies.get(message.get("id", -1))
             if reply is not None and not reply.done():
@@ -176,6 +178,9 @@ class Mirror:
                     modifiers = list(message.get("modifiers", []))
                     steps = hid.mac_key(code, modifiers)
                     switches_language = code == hid.MAC_CAPS_LOCK or (code == hid.MAC_SPACE and modifiers == ["control"])
+                # A tap or a Command shortcut (Spotlight, app switching) may bring another app forward.
+                if message["type"] == "tap" or "command" in message.get("modifiers", []):
+                    self.navigation_locked = True
                 if steps:
                     sending = self.bluetooth == "ready"
                     try:
@@ -186,8 +191,6 @@ class Mirror:
                         raise
                     if switches_language and self.korean is not None:
                         self.korean = not self.korean
-                    if message["type"] == "tap":
-                        self.navigation_locked = True
         except Exception:
             log.warning("could not send the person's %s to the phone", message.get("type"), exc_info=True)
 
@@ -245,6 +248,8 @@ class Mirror:
         """
         self._switching = True
         self._switching_to = link
+        if self.bluetooth is not None:
+            self.navigation_locked = True
         self._relinked.set()
         self._relinked = asyncio.Event()
         try:

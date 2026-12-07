@@ -28,6 +28,7 @@ GUARD_MAX_ELEMENTS = 40
 MIRROR_FRAME_SCALE = 2
 PHONE_POLL = 1.0
 CLOSE_LIMIT = 5.0
+AFTER_TAP_SETTLE = 0.8
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -214,6 +215,20 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             "which checks the app before opening it: call open_app with the bundle id of the app to use."
         )
 
+    async def left_the_app() -> str | None:
+        """After an agent tap over Bluetooth: why the screen no longer looks like the app it opened."""
+        await asyncio.sleep(AFTER_TAP_SETTLE)
+        try:
+            texts = await read_screen()
+            names, installed = await blocked_apps()
+        except ToolError as exc:
+            return f"the screen could not be read after the tap ({exc})"
+        screen = navigation_screen(texts, installed)
+        if screen is not None:
+            return f"the tap led to the {screen}"
+        found = blocked_app_text(texts, names)
+        return None if found is None else f"the tap led to {found!r}"
+
     async def guard_screen() -> None:
         if mirror.bluetooth is not None and mirror.navigation_locked:
             raise ToolError(navigation_refusal("macthumb does not know which app is in front"))
@@ -254,6 +269,13 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 await call(service.act("tap", x=x, y=y, coord_space="point"))
             else:
                 await mirror.press(hid.tap(x, y, await screen_points()))
+                # A link, a share sheet or a banner can take a tap into another app, and Bluetooth
+                # cannot tell which app is in front, so the screen is read again right away.
+                why = await left_the_app()
+                if why is not None:
+                    mirror.navigation_locked = True
+                    await mirror.press(hid.HOME)
+                    raise ToolError(navigation_refusal(f"{why}, so macthumb went home"))
         return {"tapped": {"x": x, "y": y}}
 
     @server.tool()
