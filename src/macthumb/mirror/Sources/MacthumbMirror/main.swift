@@ -99,15 +99,43 @@ final class Link {
     }
 }
 
+// Window geometry, after the Device Hub window in Xcode: a bar with the window
+// buttons and the device name on top, the phone below it, nothing else.
+enum Layout {
+    static let bar: CGFloat = 48
+    static let corner: CGFloat = 34
+    static let pad: CGFloat = 10
+    static let bezel: CGFloat = 0.03 // of the device width
+    static let minWidth: CGFloat = 220
+
+    private static func deviceRatio(_ screen: CGSize) -> CGFloat {
+        (1 - 2 * bezel) * screen.height / screen.width + 2 * bezel
+    }
+
+    static func height(forWidth width: CGFloat, screen: CGSize) -> CGFloat {
+        bar + pad + (width - 2 * pad) * deviceRatio(screen)
+    }
+
+    static func width(forHeight height: CGFloat, screen: CGSize) -> CGFloat {
+        (height - bar - pad) / deviceRatio(screen) + 2 * pad
+    }
+
+    static func screenRadius(_ screenWidth: CGFloat) -> CGFloat { screenWidth * 0.14 }
+}
+
 final class PhoneView: NSView {
     var screenImage: NSImage? { didSet { needsDisplay = true } }
     var screenSize = CGSize(width: 390, height: 844)
+    // Shown while paused, under any passing toast.
+    var pausedNote: String? { didSet { needsDisplay = true } }
     private var taps: [(point: CGPoint, released: Date?)] = []
     private var bubble: (text: String, released: Date?)?
+    private var toast: (text: String, color: NSColor, released: Date?)?
     private var animation: Timer?
 
     private let tapLife: TimeInterval = 1.2
     private let bubbleLife: TimeInterval = 3.0
+    private let toastLife: TimeInterval = 2.5
 
     override var isFlipped: Bool { true }
 
@@ -121,10 +149,17 @@ final class PhoneView: NSView {
         animate()
     }
 
+    // A toast stays until release() when untilDone, otherwise it fades on its own.
+    func showToast(_ text: String, color: NSColor, untilDone: Bool) {
+        toast = (text, color, untilDone ? nil : Date())
+        animate()
+    }
+
     func release() {
         let now = Date()
         taps = taps.map { ($0.point, $0.released ?? now) }
         if let current = bubble, current.released == nil { bubble = (current.text, now) }
+        if let current = toast, current.released == nil { toast = (current.text, current.color, now) }
         animate()
     }
 
@@ -140,8 +175,9 @@ final class PhoneView: NSView {
             guard let self else { return }
             self.taps.removeAll { self.fade($0.released, over: self.tapLife) >= 1 }
             if let bubble = self.bubble, self.fade(bubble.released, over: self.bubbleLife) >= 1 { self.bubble = nil }
+            if let toast = self.toast, self.fade(toast.released, over: self.toastLife) >= 1 { self.toast = nil }
             self.needsDisplay = true
-            if self.taps.isEmpty && self.bubble == nil {
+            if self.taps.isEmpty && self.bubble == nil && self.toast == nil {
                 self.animation?.invalidate()
                 self.animation = nil
             }
@@ -149,7 +185,7 @@ final class PhoneView: NSView {
     }
 
     private var screenRect: CGRect {
-        let room = bounds.insetBy(dx: 12, dy: 12)
+        let room = bounds.insetBy(dx: bounds.width * Layout.bezel, dy: bounds.width * Layout.bezel)
         let scale = min(room.width / screenSize.width, room.height / screenSize.height)
         let size = CGSize(width: screenSize.width * scale, height: screenSize.height * scale)
         return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
@@ -158,10 +194,15 @@ final class PhoneView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let screen = screenRect
         let scale = screen.width / screenSize.width
-        let radius = 48 * scale
+        let radius = Layout.screenRadius(screen.width)
+        let bezel = screen.minX - bounds.minX
 
+        // Titanium edge, then the black bezel around the screen.
+        NSColor(white: 0.36, alpha: 1).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius + bezel, yRadius: radius + bezel).fill()
         NSColor.black.setFill()
-        NSBezierPath(roundedRect: screen.insetBy(dx: -8, dy: -8), xRadius: radius + 8, yRadius: radius + 8).fill()
+        let inner = bounds.insetBy(dx: 1.5, dy: 1.5)
+        NSBezierPath(roundedRect: inner, xRadius: radius + bezel - 1.5, yRadius: radius + bezel - 1.5).fill()
 
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(roundedRect: screen, xRadius: radius, yRadius: radius).addClip()
@@ -210,18 +251,161 @@ final class PhoneView: NSView {
             NSBezierPath(roundedRect: frame, xRadius: 14, yRadius: 14).fill()
             text.draw(with: frame.insetBy(dx: pad, dy: pad), options: [.usesLineFragmentOrigin])
         }
+
+        if let toast, fade(toast.released, over: toastLife) < 1 {
+            // Hold for most of the life, then fade out.
+            let age = fade(toast.released, over: toastLife)
+            drawToast(toast.text, color: toast.color, alpha: age < 0.7 ? 1 : (1 - age) / 0.3, in: screen, scale: scale)
+        } else if let pausedNote {
+            drawToast(pausedNote, color: Mode.paused.color, alpha: 1, in: screen, scale: scale)
+        }
         NSGraphicsContext.restoreGraphicsState()
     }
+
+    // A translucent capsule under the status bar, like a system banner.
+    private func drawToast(_ message: String, color: NSColor, alpha: Double, in screen: CGRect, scale: CGFloat) {
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        let text = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color.withAlphaComponent(alpha)])
+        text.append(NSAttributedString(string: message, attributes: [.foregroundColor: NSColor.white.withAlphaComponent(alpha)]))
+        text.addAttribute(.font, value: font, range: NSRange(location: 0, length: text.length))
+        let maxWidth = screen.width - 32
+        let box = text.boundingRect(with: CGSize(width: maxWidth - 28, height: 60), options: [.usesLineFragmentOrigin])
+        let frame = CGRect(
+            x: screen.midX - (box.width + 28) / 2,
+            y: screen.minY + 58 * scale,
+            width: box.width + 28,
+            height: box.height + 14
+        )
+        NSColor(white: 0.08, alpha: 0.8 * alpha).setFill()
+        NSBezierPath(roundedRect: frame, xRadius: frame.height / 2, yRadius: frame.height / 2).fill()
+        text.draw(with: frame.insetBy(dx: 14, dy: 7), options: [.usesLineFragmentOrigin])
+    }
+}
+
+final class TopBar: NSView {
+    let lights: [NSButton]
+    let pauseButton = NSButton()
+    let shotButton = NSButton()
+    var subtitle = NSAttributedString() { didSet { needsDisplay = true } }
+    private var hoveringLights = false
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        let mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        lights = [.closeButton, .miniaturizeButton, .zoomButton].compactMap { NSWindow.standardWindowButton($0, for: mask) }
+        super.init(frame: frame)
+        for button in [pauseButton, shotButton] {
+            button.isBordered = false
+            button.imagePosition = .imageOnly
+            button.contentTintColor = .labelColor
+            button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        }
+        shotButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
+        shotButton.setAccessibilityLabel(localized("스크린샷", "Screenshot"))
+        shotButton.toolTip = localized("폰 화면을 데스크톱에 저장", "Save the phone screen to the Desktop")
+        (lights + [pauseButton, shotButton]).forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    // Asked by the standard window buttons to decide whether to show their glyphs.
+    @objc func _mouseInGroup(_ button: NSButton) -> Bool { hoveringLights }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        guard let first = lights.first, let last = lights.last else { return }
+        addTrackingArea(NSTrackingArea(rect: first.frame.union(last.frame), options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHover(true) }
+    override func mouseExited(with event: NSEvent) { setHover(false) }
+
+    private func setHover(_ on: Bool) {
+        hoveringLights = on
+        lights.forEach { $0.needsDisplay = true }
+    }
+
+    private var capsule: CGRect {
+CGRect(x: bounds.maxX - 18 - 68, y: bounds.midY - 14, width: 68, height: 28)
+    }
+
+    override func layout() {
+        super.layout()
+        var x: CGFloat = 20
+        for light in lights {
+            light.setFrameOrigin(NSPoint(x: x, y: bounds.midY - light.frame.height / 2))
+            x += 20
+        }
+        shotButton.frame = CGRect(x: capsule.maxX - 34, y: capsule.minY, width: 30, height: capsule.height)
+        pauseButton.frame = CGRect(x: capsule.minX + 4, y: capsule.minY, width: 30, height: capsule.height)
+        updateTrackingAreas()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        NSBezierPath(roundedRect: capsule, xRadius: capsule.height / 2, yRadius: capsule.height / 2).fill()
+
+        let left = (lights.last?.frame.maxX ?? 60) + 14
+        let room = capsule.minX - 8 - left
+        let title = NSAttributedString(string: "iPhone", attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.labelColor,
+        ])
+        title.draw(with: CGRect(x: left, y: bounds.midY - 16, width: room, height: 17), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        subtitle.draw(with: CGRect(x: left, y: bounds.midY + 1, width: room, height: 15), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+// The rounded shell that is the whole visible window; dragging it moves the window.
+final class ShellView: NSView {
+    let bar = TopBar()
+    let phone = PhoneView()
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        addSubview(bar)
+        addSubview(phone)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+
+    override func layout() {
+        super.layout()
+        bar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.bar)
+        phone.frame = CGRect(x: Layout.pad, y: Layout.bar, width: bounds.width - 2 * Layout.pad, height: bounds.height - Layout.bar - Layout.pad)
+        // The shadow of a transparent window follows what was drawn, so redo it after a resize.
+        DispatchQueue.main.async { [weak self] in self?.window?.invalidateShadow() }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = Layout.corner
+        let shell = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        NSColor.windowBackgroundColor.setFill()
+        shell.fill()
+        NSColor.separatorColor.setStroke()
+        shell.lineWidth = 1
+        shell.stroke()
+    }
+}
+
+// Borderless so the window is the phone shape, but still able to take key focus.
+final class MirrorWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let link: Link
-    private let phone = PhoneView()
-    private let status = NSTextField(labelWithString: "")
-    private let pauseButton = NSButton()
+    private let shell = ShellView()
+    private var phone: PhoneView { shell.phone }
     private var window: NSWindow!
+    private var frameBeforeZoom: NSRect?
     private var sessionOver = false
-    private var lastLine = localized("에이전트를 기다리는 중", "Waiting for the agent")
     private var mode = Mode.idle { didSet { render() } }
 
     init(link: Link) {
@@ -242,6 +426,7 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window.deminiaturize(nil)
         window.makeKeyAndOrderFront(nil)
         return false
     }
@@ -252,10 +437,15 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return .terminateNow
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if mode != .paused { togglePause() }
-        window.orderOut(nil)
-        return false
+    // Resizing keeps the phone's proportions, following whichever edge moved more.
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        let screen = phone.screenSize
+        let fromHeight = Layout.width(forHeight: frameSize.height, screen: screen)
+        let current = sender.frame.width
+        var width = abs(frameSize.width - current) >= abs(fromHeight - current) ? frameSize.width : fromHeight
+        width = max(width, Layout.minWidth)
+        frameBeforeZoom = nil
+        return NSSize(width: width, height: Layout.height(forWidth: width, screen: screen))
     }
 
     private func buildMenu() {
@@ -269,50 +459,95 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func buildWindow() {
-        status.lineBreakMode = .byTruncatingTail
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        pauseButton.bezelStyle = .rounded
-        pauseButton.controlSize = .large
-        pauseButton.target = self
-        pauseButton.action = #selector(togglePause)
+        let bar = shell.bar
+        let actions: [Selector] = [#selector(hideWindow), #selector(minimizeWindow), #selector(toggleZoom)]
+        for (light, action) in zip(bar.lights, actions) {
+            light.target = self
+            light.action = action
+        }
+        bar.pauseButton.target = self
+        bar.pauseButton.action = #selector(togglePause)
+        bar.shotButton.target = self
+        bar.shotButton.action = #selector(saveScreenshot)
+        bar.shotButton.isEnabled = false
 
-        let stack = NSStackView(views: [phone, status, pauseButton])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 16, right: 16)
-        phone.translatesAutoresizingMaskIntoConstraints = false
-        phone.setContentHuggingPriority(.defaultLow, for: .vertical)
-        NSLayoutConstraint.activate([
-            phone.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
-            status.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -32),
-        ])
-
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 760),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let width: CGFloat = 340
+        window = MirrorWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: Layout.height(forWidth: width, screen: phone.screenSize)),
+            styleMask: [.borderless, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "macthumb"
-        window.contentView = stack
-        window.contentMinSize = NSSize(width: 240, height: 480)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.contentView = shell
         window.isReleasedWhenClosed = false
         window.delegate = self
         if let visible = NSScreen.main?.visibleFrame {
-            window.setFrameTopLeftPoint(NSPoint(x: visible.maxX - 360, y: visible.maxY - 20))
+            window.setFrameTopLeftPoint(NSPoint(x: visible.maxX - width - 20, y: visible.maxY - 20))
         }
+    }
+
+    // Keeps the top-left corner and width, fitting the height to the phone.
+    private func fitWindow(width: CGFloat) {
+        let height = Layout.height(forWidth: width, screen: phone.screenSize)
+        let top = window.frame.maxY
+        window.setFrame(NSRect(x: window.frame.minX, y: top - height, width: width, height: height), display: true)
+    }
+
+    @objc private func hideWindow() {
+        if mode != .paused { togglePause() }
+        window.orderOut(nil)
+    }
+
+    @objc private func minimizeWindow() {
+        window.miniaturize(nil)
+    }
+
+    // The green button: as tall as the screen allows, and back.
+    @objc private func toggleZoom() {
+        if let frame = frameBeforeZoom {
+            window.setFrame(frame, display: true, animate: true)
+            frameBeforeZoom = nil
+            return
+        }
+        guard let visible = window.screen?.visibleFrame else { return }
+        let saved = window.frame
+        let height = visible.height - 20
+        let width = Layout.width(forHeight: height, screen: phone.screenSize)
+        let x = min(max(saved.minX, visible.minX), visible.maxX - width)
+        window.setFrame(NSRect(x: x, y: visible.maxY - 10 - height, width: width, height: height), display: true, animate: true)
+        frameBeforeZoom = saved
     }
 
     @objc private func togglePause() {
         if mode == .paused {
             link.send("resume")
-            lastLine = localized("에이전트를 기다리는 중", "Waiting for the agent")
+            phone.pausedNote = nil
+            phone.showToast(localized("다시 에이전트가 폰을 쓸 수 있어요", "The agent can use the phone again"), color: Mode.idle.color, untilDone: false)
             mode = .idle
         } else {
             link.send("pause")
-            lastLine = localized("멈춤: 에이전트가 폰을 조작할 수 없어요", "Paused: the agent cannot use the phone")
+            phone.pausedNote = localized("멈춤: 에이전트가 폰을 조작할 수 없어요", "Paused: the agent cannot use the phone")
             mode = .paused
+        }
+    }
+
+    @objc private func saveScreenshot() {
+        guard let image = phone.screenImage,
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else { return }
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
+        let file = desktop.appendingPathComponent("macthumb \(stamp.string(from: Date())).png")
+        do {
+            try png.write(to: file)
+            phone.showToast(localized("데스크톱에 저장했어요", "Saved to the Desktop"), color: Mode.idle.color, untilDone: false)
+        } catch {
+            phone.showToast(localized("스크린샷을 저장하지 못했어요", "Could not save the screenshot"), color: Mode.paused.color, untilDone: false)
         }
     }
 
@@ -323,35 +558,53 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   let data = Data(base64Encoded: encoded),
                   let image = NSImage(data: data) else { return }
             if let width = message["width"] as? Double, let height = message["height"] as? Double {
-                phone.screenSize = CGSize(width: width, height: height)
+                let size = CGSize(width: width, height: height)
+                if size != phone.screenSize {
+                    phone.screenSize = size
+                    fitWindow(width: window.frame.width)
+                }
             }
             phone.screenImage = image
+            shell.bar.shotButton.isEnabled = true
         case "action":
-            lastLine = describe(message)
             if message["action"] as? String == "tap", let x = message["x"] as? Double, let y = message["y"] as? Double {
                 phone.showTap(x: x, y: y)
             }
             if message["action"] as? String == "type_text", let text = message["text"] as? String {
                 phone.showTyping(text)
             }
-            if mode != .paused { mode = .working } else { render() }
+            if mode != .paused {
+                phone.showToast(describe(message), color: Mode.working.color, untilDone: true)
+                mode = .working
+            }
         case "done":
             phone.release()
             if mode != .paused { mode = .idle }
         case "refused":
-            lastLine = localized("멈춤 상태라 에이전트의 조작을 막았어요", "Paused, so the agent's action was blocked")
-            render()
+            phone.pausedNote = localized("멈춤 상태라 에이전트의 조작을 막았어요", "Paused, so the agent's action was blocked")
         default:
             break
         }
     }
 
     private func render() {
-        let text = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: mode.color])
-        text.append(NSAttributedString(string: lastLine, attributes: [.foregroundColor: NSColor.labelColor]))
-        text.addAttribute(.font, value: NSFont.systemFont(ofSize: 13), range: NSRange(location: 0, length: text.length))
-        status.attributedStringValue = text
-        pauseButton.title = mode == .paused ? localized("재개", "Resume") : localized("멈춤", "Pause")
+        let word: String
+        switch mode {
+        case .idle: word = localized("대기 중", "Waiting")
+        case .working: word = localized("작업 중", "Working")
+        case .paused: word = localized("멈춤", "Paused")
+        }
+        let subtitle = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: mode.color])
+        subtitle.append(NSAttributedString(string: word, attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
+        subtitle.addAttribute(.font, value: NSFont.systemFont(ofSize: 11), range: NSRange(location: 0, length: subtitle.length))
+        shell.bar.subtitle = subtitle
+
+        let pause = shell.bar.pauseButton
+        pause.setAccessibilityLabel(mode == .paused ? localized("재개", "Resume") : localized("멈춤", "Pause"))
+        pause.image = NSImage(systemSymbolName: mode == .paused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
+        pause.toolTip = mode == .paused
+            ? localized("에이전트가 다시 폰을 쓰게 해요", "Let the agent use the phone again")
+            : localized("에이전트가 폰을 못 만지게 멈춰요", "Stop the agent from touching the phone")
         NSApp.applicationIconImage = dockIcon(mode.color)
     }
 }
