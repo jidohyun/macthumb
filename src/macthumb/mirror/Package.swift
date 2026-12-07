@@ -8,7 +8,8 @@ let package = Package(
         .executableTarget(
             name: "MacthumbMirror",
             path: "Sources/MacthumbMirror",
-            linkerSettings: ["IOBluetooth", "CoreBluetooth", "Vision"].map { .linkedFramework($0) }
+            linkerSettings: ["IOBluetooth", "CoreBluetooth", "ScreenCaptureKit", "Vision"].map { .linkedFramework($0) }
         ),
+        .testTarget(name: "MacthumbMirrorTests", dependencies: ["MacthumbMirror"], path: "Tests/MacthumbMirrorTests"),
     ]
 )

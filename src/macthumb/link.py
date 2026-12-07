@@ -162,14 +162,15 @@ async def _usb_lockdown(udid: str | None) -> AsyncIterator[UsbmuxLockdownClient]
         await lockdown.close()
 
 
-async def prepare_bluetooth(udid: str | None) -> tuple[str, bool]:
-    """Over USB: returns the phone's Bluetooth address and whether AssistiveTouch was on, turning it on."""
+async def prepare_bluetooth(udid: str | None) -> tuple[str, str, bool]:
+    """Over USB: returns the phone's Bluetooth address, its name and whether AssistiveTouch was on, turning it on."""
     async with _usb_lockdown(udid) as lockdown:
         address = str(await lockdown.get_value(key="BluetoothAddress"))
+        name = str(await lockdown.get_value(key="DeviceName"))
         was_on = bool(await lockdown.get_value(**ASSISTIVE_TOUCH))
         if not was_on:
             await lockdown.set_value(True, **ASSISTIVE_TOUCH)
-    return address, was_on
+    return address, name, was_on
 
 
 async def set_assistive_touch(udid: str | None, on: bool) -> None:

@@ -141,13 +141,13 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
     async def screenshot() -> list[Image | str]:
         """Capture the iPhone screen as a JPEG sized in screen points."""
         async with mirror.step("screenshot", control=False):
-            jpeg, size = await mirror.guard(capture_jpeg(service))
+            jpeg, size = await (mirror.window_capture() if mirror.airplay else mirror.guard(capture_jpeg(service)))
         return [Image(data=jpeg, format="jpeg"), f"{size[0]}x{size[1]} points"]
 
     @server.tool()
     async def ui_tree(max_elements: int = 60) -> dict[str, Any]:
-        """Read the accessibility labels and roles of the foreground screen. With `--input bt` it reads
-        the screen's text instead, each piece with its center in points."""
+        """Read the accessibility labels and roles of the foreground screen. With `--input bt` (and so
+        with `--screen airplay`) it reads the screen's text instead, each piece with its center in points."""
         async with mirror.step("ui_tree", control=False):
             if mirror.bluetooth is None:
                 tree = await call(service.ax_elements(max_elements=max_elements))
@@ -161,6 +161,8 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
     async def open_app(bundle_id: str) -> dict[str, Any]:
         """Open an app by bundle id, e.g. com.apple.mobilenotes. Banking, payment, wallet,
         authenticator and password apps are refused."""
+        if mirror.airplay:
+            raise ToolError("NOT_AVAILABLE: with --screen airplay macthumb cannot launch apps; go home and tap the app's icon.")
         async with mirror.step("open_app", control=True, bundle_id=bundle_id):
             await call(service.act("launch_app", bundle_id=bundle_id))
             mirror.navigation_locked = False
@@ -178,6 +180,8 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         return {"pressed": "home"}
 
     async def screen_points() -> tuple[int, int]:
+        if mirror.airplay:
+            return (await mirror.window_capture())[1]
         if mirror.screen is None:
             mirror.screen = (await mirror.guard(capture_jpeg(service)))[1]
         return mirror.screen
@@ -206,6 +210,8 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
 
     async def read_screen() -> list[dict[str, Any]]:
         # Bluetooth input reads the screen as text, never through accessibility, which moves focus.
+        if mirror.airplay:
+            return await mirror.read_text()
         jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
         return await mirror.read_text(jpeg)
 

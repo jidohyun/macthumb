@@ -7,10 +7,11 @@ import CoreBluetooth
 //                  action {action, x?, y?, text?, bundle_id?}, done, refused {action}
 //                  phone {link: "usb" | "wifi" | null when the phone cannot be reached}
 //                  with --bluetooth: hid {id, reports: [[hex report, ms to wait after it]]}, connect, cancel
-//                  read {id, jpeg}: the text on that screenshot, for the Bluetooth guard rails
+//                  with --airplay: capture {id}; with --bluetooth or --airplay: read {id, jpeg?}
 //   app -> server: hello {pid}, pause, resume
 //                  with --bluetooth: bluetooth {state}, hid-done {id, error or null},
-//                  and what the person does on the phone screen: tap {x, y in points}, key {code, modifiers}
+//                  and what the person does on the phone screen: tap {x, y, width, height in points}, key {code, modifiers}
+//                  with --airplay: captured {id, jpeg, width, height, age_ms} or {id, error},
 //                  texts {id, items: [{text, x, y}]} or {id, error}
 // When the socket closes the session is over and the app quits.
 
@@ -513,6 +514,7 @@ final class MirrorWindow: NSWindow {
 final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let link: Link
     private let bluetooth: BluetoothInput?
+    private let airplay: AirPlayScreen?
     private let shell = ShellView()
     private var phone: PhoneView { shell.phone }
     private var window: NSWindow!
@@ -522,9 +524,10 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var phoneLink: String? = "usb"
     private var mode = Mode.idle { didSet { render() } }
 
-    init(link: Link, bluetooth: BluetoothInput?) {
+    init(link: Link, bluetooth: BluetoothInput?, airplay: AirPlayScreen?) {
         self.link = link
         self.bluetooth = bluetooth
+        self.airplay = airplay
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -538,7 +541,11 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         link.start()
         link.send(["type": "hello", "pid": Int(ProcessInfo.processInfo.processIdentifier)])
         if let bluetooth {
-            phone.onTap = { [weak self] point in self?.link.send(["type": "tap", "x": Double(point.x), "y": Double(point.y)]) }
+            phone.onTap = { [weak self] point in
+                guard let self else { return }
+                let screen = self.phone.screenSize
+                self.link.send(["type": "tap", "x": Double(point.x), "y": Double(point.y), "width": Double(screen.width), "height": Double(screen.height)])
+            }
             phone.onKey = { [weak self] code, modifiers in self?.link.send(["type": "key", "code": code, "modifiers": modifiers]) }
             bluetooth.onChange = { [weak self] state in
                 self?.link.send(["type": "bluetooth", "state": state.rawValue])
@@ -547,12 +554,18 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bluetooth.start()
             window.makeFirstResponder(phone)
         }
+        if let airplay {
+            airplay.onFrame = { [weak self] image, size in self?.show(NSImage(cgImage: image, size: size), size: size) }
+            airplay.onChange = { [weak self] _ in self?.render() }
+            airplay.start()
+        }
         render()
         window.orderFrontRegardless()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         bluetooth?.stop()
+        airplay?.stop()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -681,7 +694,7 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // A phone screen frame from the server, sized in screen points.
+    // A phone screen frame, sized in screen points, from the server or the AirPlay window.
     private func show(_ image: NSImage, size: CGSize?) {
         if let size, size != phone.screenSize {
             phone.screenSize = size
@@ -746,6 +759,14 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bluetooth?.connect()
         case "cancel":
             bluetooth?.cancel()
+        case "capture":
+            let id = message["id"] as? Int ?? 0
+            if let shot = airplay?.jpeg() {
+                link.send(["type": "captured", "id": id, "jpeg": shot.data.base64EncodedString(),
+                           "width": Int(shot.size.width), "height": Int(shot.size.height), "age_ms": shot.ageMs])
+            } else {
+                link.send(["type": "captured", "id": id, "error": "no AirPlay frame yet"])
+            }
         case "read":
             let id = message["id"] as? Int ?? 0
             let reply: ([[String: Any]]?) -> Void = { [weak self] items in
@@ -754,6 +775,8 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let encoded = message["jpeg"] as? String, let data = Data(base64Encoded: encoded),
                let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 recognizeText(image, size: CGSize(width: image.width, height: image.height), done: reply)
+            } else if let airplay {
+                airplay.readText(done: reply)
             } else {
                 reply(nil)
             }
@@ -775,10 +798,10 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             color = Mode.idle.color
         }
         if let phoneLink {
-            word += phoneLink == "wifi" ? " · Wi-Fi" : " · USB"
+            word += ["wifi": " · Wi-Fi", "airplay": " · AirPlay"][phoneLink] ?? " · USB"
         }
         if let bluetooth, bluetooth.state == .ready { word += localized(" · 블루투스", " · Bluetooth") }
-        phone.hint = bluetooth.flatMap(bluetoothHint)
+        phone.hint = airplayHint() ?? bluetooth.flatMap(bluetoothHint)
         let subtitle = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color])
         subtitle.append(NSAttributedString(string: word, attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
         subtitle.addAttribute(.font, value: NSFont.systemFont(ofSize: 11), range: NSRange(location: 0, length: subtitle.length))
@@ -789,6 +812,18 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shell.bar.needsLayout = true
         shell.bar.needsDisplay = true
         NSApp.applicationIconImage = dockIcon(color)
+    }
+
+    private func airplayHint() -> String? {
+        switch airplay?.state {
+        case .searching: return localized("아이폰 제어 센터 > 화면 미러링에서 이 Mac을 골라 주세요", "On the iPhone, choose this Mac in Control Center > Screen Mirroring")
+        case .denied:
+            return localized("시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 macthumb을 허용해 주세요",
+                             "Allow macthumb in System Settings > Privacy & Security > Screen & System Audio Recording")
+        case .crowded:
+            return localized("AirPlay 창이 여러 개라 어느 것이 이 아이폰인지 알 수 없어요", "More than one AirPlay window has this iPhone's name")
+        case .showing, nil: return nil
+        }
     }
 
     private func bluetoothHint(_ bluetooth: BluetoothInput) -> String? {
@@ -830,12 +865,14 @@ signal(SIGPIPE, SIG_IGN)
 let arguments = CommandLine.arguments
 guard let flag = arguments.firstIndex(of: "--socket"), flag + 1 < arguments.count,
       let link = Link(path: arguments[flag + 1]) else {
-    FileHandle.standardError.write(Data("usage: MacthumbMirror --socket <path to the macthumb socket> [--bluetooth <iPhone address>]\n".utf8))
+    FileHandle.standardError.write(Data("usage: MacthumbMirror --socket <path to the macthumb socket> [--bluetooth <iPhone address>] [--airplay [--phone-name <name>]]\n".utf8))
     exit(2)
 }
 let bluetooth = arguments.firstIndex(of: "--bluetooth").flatMap { $0 + 1 < arguments.count ? BluetoothInput(target: arguments[$0 + 1]) : nil }
+let phoneName = arguments.firstIndex(of: "--phone-name").flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
+let airplay = arguments.contains("--airplay") ? phoneName.map { AirPlayScreen(phoneName: $0) } : nil
 let app = NSApplication.shared
-let delegate = MirrorApp(link: link, bluetooth: bluetooth)
+let delegate = MirrorApp(link: link, bluetooth: bluetooth, airplay: airplay)
 app.delegate = delegate
 app.setActivationPolicy(.regular)
 app.run()

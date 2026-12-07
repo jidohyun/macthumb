@@ -59,6 +59,12 @@ BLUETOOTH_NOT_CONNECTED = (
     "after that keep the phone near and unlocked. The macthumb window shows when it is connected."
 )
 
+AIRPLAY_NOT_SHOWING = (
+    "AIRPLAY_NOT_SHOWING: the phone screen comes from this Mac's AirPlay receiver, and no mirrored iPhone is "
+    "showing there. Ask the person to open Control Center on the iPhone, tap Screen Mirroring and choose this Mac."
+)
+SWITCHING = "PHONE_RECONNECTING: macthumb is switching between USB and Wi-Fi to reach the iPhone. Try again now."
+
 Capture = Callable[[], Awaitable[tuple[bytes, tuple[int, int]]]]
 AppSource = Callable[[], Awaitable[Path]]
 T = TypeVar("T")
@@ -71,17 +77,27 @@ class Mirror:
     Without an app source there is no window, and only the switch and the gate are used.
     With a `bluetooth` address the app also acts as a Bluetooth keyboard and pointer for that
     phone; `bluetooth` then holds the link's state as the app reports it ("ready" once usable).
+    With `airplay` the app watches the phone mirrored to this Mac's AirPlay receiver, and
+    screenshots and screen text come from that window instead of the phone link.
     """
 
-    def __init__(self, app: AppSource | None = None, bluetooth: str | None = None) -> None:
+    def __init__(
+        self,
+        app: AppSource | None = None,
+        bluetooth: str | None = None,
+        airplay: bool = False,
+        phone_name: str | None = None,
+    ) -> None:
         self.paused = False
-        self.link: str | None = "usb"
+        self.link: str | None = "airplay" if airplay else "usb"
+        self.airplay = airplay
         self.bluetooth: str | None = "waiting" if bluetooth else None
         self.screen: tuple[int, int] | None = None
         # The phone keyboard's language as far as macthumb knows: None at first (iOS remembers the last
         # one) and after a switch may have been cut off.
         self.korean: bool | None = None
         self._target = bluetooth
+        self._phone_name = phone_name
         self._app_pid: int | None = None
         self._stale_until = 0.0
         # With Bluetooth input the agent acts only inside an app it opened with open_app: the lock is
@@ -110,7 +126,7 @@ class Mirror:
             self.bluetooth = str(message.get("state"))
             if self.bluetooth != "ready":
                 self.navigation_locked = True
-        elif kind in ("hid-done", "texts"):
+        elif kind in ("hid-done", "captured", "texts"):
             reply = self._replies.get(message.get("id", -1))
             if reply is not None and not reply.done():
                 reply.set_result(message)
@@ -151,11 +167,22 @@ class Mirror:
         if reply.get("error"):
             raise ToolError(f"BLUETOOTH_ERROR: {reply['error']}")
 
-    async def read_text(self, jpeg: bytes) -> list[dict[str, Any]]:
-        """Text the app recognizes on the screenshot `jpeg`, each with its center in the image's units."""
-        reply = await self._request({"type": "read", "jpeg": base64.b64encode(jpeg).decode()}, 10)
+    async def window_capture(self) -> tuple[bytes, tuple[int, int]]:
+        """The latest frame of the AirPlay window as JPEG, with its size in points."""
+        reply = await self._request({"type": "capture"}, 5)
         if reply.get("error"):
-            raise ToolError(f"SCREEN_UNREADABLE: {reply['error']}")
+            raise ToolError(f"{AIRPLAY_NOT_SHOWING} ({reply['error']})")
+        self.screen = (int(reply["width"]), int(reply["height"]))
+        return base64.b64decode(reply["jpeg"]), self.screen
+
+    async def read_text(self, jpeg: bytes | None = None) -> list[dict[str, Any]]:
+        """Text the app recognizes on `jpeg`, or on the latest AirPlay frame, each with its center in points."""
+        message: dict[str, Any] = {"type": "read"}
+        if jpeg is not None:
+            message["jpeg"] = base64.b64encode(jpeg).decode()
+        reply = await self._request(message, 10)
+        if reply.get("error"):
+            raise ToolError(f"{AIRPLAY_NOT_SHOWING} ({reply['error']})" if jpeg is None else f"SCREEN_UNREADABLE: {reply['error']}")
         return list(reply["items"])
 
     async def _person(self, message: dict[str, Any], received: float) -> None:
@@ -168,19 +195,20 @@ class Mirror:
                     self._stale_until = max(self._stale_until, now)
                     log.info("dropped the person's %s: the screen may have changed while it waited", message["type"])
                     return
+                # Any tap or key from the person may bring another app forward (a link, Return,
+                # Spotlight), so the agent waits for its next open_app.
+                self.navigation_locked = True
                 if message["type"] == "tap":
-                    if self.screen is None:
+                    sized = (float(message["width"]), float(message["height"])) if "width" in message else self.screen
+                    if sized is None:
                         return
-                    steps = hid.tap(float(message["x"]), float(message["y"]), self.screen)
+                    steps = hid.tap(float(message["x"]), float(message["y"]), sized)
                     switches_language = False
                 else:
                     code = int(message["code"])
                     modifiers = list(message.get("modifiers", []))
                     steps = hid.mac_key(code, modifiers)
                     switches_language = code == hid.MAC_CAPS_LOCK or (code == hid.MAC_SPACE and modifiers == ["control"])
-                # Any tap or key from the person may bring another app forward (a link, Return,
-                # Spotlight), so the agent waits for its next open_app.
-                self.navigation_locked = True
                 if steps:
                     sending = self.bluetooth == "ready"
                     try:
@@ -312,6 +340,8 @@ class Mirror:
                 "--socket",
                 socket_path,
                 *(["--bluetooth", self._target] if self._target else []),
+                *(["--airplay"] if self.airplay else []),
+                *(["--phone-name", self._phone_name] if self.airplay and self._phone_name else []),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -325,7 +355,8 @@ class Mirror:
             return
         self._writer = writer
         self._send({"type": "phone", "link": self.link})
-        self._spawn(self._stream_frames(capture, writer))
+        if not self.airplay:
+            self._spawn(self._stream_frames(capture, writer))
         try:
             async for line in reader:
                 try:

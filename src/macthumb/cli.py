@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import signal
 import sys
 from collections.abc import Sequence
@@ -27,6 +28,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="usb",
         help="how taps and typing reach the phone: usb, or bt to act as its Bluetooth keyboard and pointer",
     )
+    mcp.add_argument(
+        "--screen",
+        choices=["usb", "airplay"],
+        default="usb",
+        help="where the phone screen comes from: usb, or airplay when the iPhone mirrors to this Mac (needs --input bt)",
+    )
     pair = commands.add_parser("pair", help="pair with the iPhone once so it also works over Wi-Fi")
     pair.add_argument("--udid", help="which iPhone to pair when more than one is plugged in")
     args = parser.parse_args(argv)
@@ -44,22 +51,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     from agent_iphone.backend import CoreDeviceBackend
 
     from macthumb.link import PhoneLink, prepare_bluetooth, set_assistive_touch
-    from macthumb.mirror import Mirror, build_app
+    from macthumb.mirror import CACHE_DIR, Mirror, build_app
     from macthumb.server import build_server, make_service
 
+    airplay = args.screen == "airplay"
+    if airplay and args.input != "bt":
+        parser.error("--screen airplay needs --input bt: without a cable, taps and typing go over Bluetooth")
     # MCP hosts stop servers with SIGTERM; exiting through SystemExit still restores AssistiveTouch.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    bluetooth, assistive_touch_was_on = None, True
+    bluetooth, phone_name, assistive_touch_was_on = None, None, True
     if args.input == "bt":
+        remembered = CACHE_DIR / "iphone-bluetooth.json"
         try:
-            bluetooth, assistive_touch_was_on = asyncio.run(prepare_bluetooth(args.udid))
+            bluetooth, phone_name, assistive_touch_was_on = asyncio.run(prepare_bluetooth(args.udid))
         except Exception as exc:
-            parser.error(f"--input bt needs the iPhone plugged in by USB when macthumb starts ({exc})")
+            if not airplay or not remembered.exists():
+                parser.error(f"--input bt needs the iPhone plugged in by USB {'once' if airplay else 'when macthumb starts'} ({exc})")
+            try:
+                known = json.loads(remembered.read_text())
+                bluetooth, phone_name = str(known["address"]), str(known["name"])
+            except (ValueError, KeyError, TypeError) as bad:
+                parser.error(f"{remembered} is damaged ({bad!r}); plug the iPhone in by USB once")
+        else:
+            try:
+                remembered.parent.mkdir(parents=True, exist_ok=True)
+                remembered.write_text(json.dumps({"address": bluetooth, "name": phone_name}))
+            except OSError as exc:
+                print(f"macthumb could not remember the phone for --screen airplay: {exc}", file=sys.stderr)
+    if airplay and not (phone_name or "").strip():
+        parser.error("--screen airplay needs the phone's name to find its AirPlay window; plug it in by USB once")
 
     try:
         backend = CoreDeviceBackend(udid=args.udid)
         service = make_service(backend, extra_blocked=args.block)
-        build_server(service, Mirror(app=build_app, bluetooth=bluetooth), PhoneLink(backend, args.udid)).run()
+        mirror = Mirror(app=build_app, bluetooth=bluetooth, airplay=airplay, phone_name=phone_name)
+        build_server(service, mirror, None if airplay else PhoneLink(backend, args.udid)).run()
     finally:
         if not assistive_touch_was_on:
             try:
