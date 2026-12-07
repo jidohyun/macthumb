@@ -20,7 +20,7 @@ from PIL import Image as PILImage
 from macthumb import hid
 from macthumb.link import Link, Route
 from macthumb.mirror import Mirror
-from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_at, blocked_app_text, sensitive_label
+from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_at, blocked_app_text, navigation_screen, sensitive_label
 
 log = logging.getLogger(__name__)
 
@@ -28,8 +28,6 @@ GUARD_MAX_ELEMENTS = 40
 MIRROR_FRAME_SCALE = 2
 PHONE_POLL = 1.0
 CLOSE_LIMIT = 5.0
-DOCK_BAND = 110
-HOME_SCREEN_NAMES = 4
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -181,32 +179,24 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             mirror.screen = (await mirror.guard(capture_jpeg(service)))[1]
         return mirror.screen
 
-    blocked: tuple[list[str], list[str], set[str]] | None = None
+    blocked: tuple[list[str], set[str]] | None = None
 
-    async def blocked_apps() -> tuple[list[str], list[str], set[str]]:
-        """Names of the installed apps the policy blocks, of those in the dock, and of every installed app."""
+    async def blocked_apps() -> tuple[list[str], set[str]]:
+        """Names of the installed apps the policy blocks, and of every installed app, looked up once."""
         nonlocal blocked
         if blocked is not None:
             return blocked
-        prefixes = tuple(prefix.lower() for prefix in service.policy.blocked_bundle_prefixes)
         try:
             listed = await call(service.list_apps())
-            layout = await call(service.home_icons())
         except ToolError as exc:
             raise ToolError(
                 f"SCREEN_UNREADABLE: macthumb could not read the installed apps to guard this action ({exc}). Try again."
             ) from exc
+        prefixes = tuple(prefix.lower() for prefix in service.policy.blocked_bundle_prefixes)
         apps = listed.get("apps", [])
         names = [str(app.get("name", "")) for app in apps if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
         installed = {str(app.get("name", "")).strip().lower() for app in apps if app.get("name")}
-        # SpringBoard lists the dock first, and dock icons have no label to read off the screen.
-        dock = [
-            str(icon.get("name") or icon.get("bundle_id"))
-            for icon in layout.get("icons", [])
-            if icon.get("page") == 1 and icon.get("parent") is None
-            and str(icon.get("bundle_id") or "").lower().startswith(prefixes)
-        ]
-        blocked = (names, dock, installed)
+        blocked = (names, installed)
         return blocked
 
     async def read_screen() -> list[dict[str, Any]]:
@@ -232,18 +222,19 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             )
         if mirror.bluetooth is None:
             return
-        names, dock, installed = await blocked_apps()
+        names, installed = await blocked_apps()
+        screen = navigation_screen(texts, installed)
+        if screen is not None:
+            raise ToolError(
+                f"BLOCKED_NAVIGATION: this is the {screen}. With --input bt the agent moves between apps only "
+                "with open_app, which checks the app before opening it: call open_app with its bundle id."
+            )
         if point is None:
             found = blocked_app_text(texts, names)
             where = f"{found!r} is on screen"
         else:
             found = blocked_app_at(texts, point[0], point[1], names)
             where = f"the tap would land on {found!r}"
-            # Only the home screen has a dock: it is the screen where several app names can be read.
-            home = sum(str(t["text"]).strip().lower() in installed for t in texts) >= HOME_SCREEN_NAMES
-            if found is None and dock and home and mirror.screen and point[1] > mirror.screen[1] - DOCK_BAND:
-                found = dock[0]
-                where = f"the tap is in the dock, which holds {found!r}"
         if found is not None:
             raise ToolError(
                 f"BLOCKED_SENSITIVE_APP: {where}. "
@@ -292,7 +283,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             except ValueError as exc:
                 raise ToolError(f"UNSUPPORTED_TEXT: {exc}. Nothing was typed.") from exc
             await guard_screen()
-            names, _, _ = await blocked_apps()
+            names, _ = await blocked_apps()
             # Typed into a search field and sent with Return, a blocked app's name would open it.
             named = blocked_app_text([{"text": text}], names)
             if named is not None:

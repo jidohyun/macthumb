@@ -227,7 +227,7 @@ func normalizedAddress(_ address: String?) -> String {
     (address ?? "").lowercased().replacingOccurrences(of: ":", with: "-")
 }
 
-// One phone's HID link. Talks only to `target`; channels from any other device are closed.
+// One phone's HID link. Talks only to `target`; channels from any other device are left alone.
 final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAPChannelDelegate {
     enum State: String {
         // off: Bluetooth is off or not allowed. waiting: for the phone to pair or come in range.
@@ -362,7 +362,8 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
     func l2capChannelOpenComplete(_ channel: IOBluetoothL2CAPChannel!, status error: IOReturn) {
         guard let channel, normalizedAddress(channel.device?.addressString) == target else { return }
         guard error == kIOReturnSuccess else {
-            giveUp()
+            // A late failure of a spare open must not take down a link that is already working.
+            if state != .ready { giveUp() }
             return
         }
         adopt(channel)

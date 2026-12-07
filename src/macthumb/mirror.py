@@ -131,6 +131,8 @@ class Mirror:
 
     async def press(self, steps: list[hid.Step]) -> None:
         """Has the app write `steps` over Bluetooth, returning once they are all sent."""
+        if self._writer is None:
+            raise ToolError(WINDOW_NOT_RUNNING)
         if self.bluetooth != "ready":
             self._send({"type": "connect"})
             raise ToolError(BLUETOOTH_NOT_CONNECTED)
@@ -359,6 +361,9 @@ async def build_app() -> Path:
         digest.update(path.read_bytes())
     app = CACHE_DIR / f"mirror-{digest.hexdigest()[:12]}" / "macthumb.app"
     if (app / "Contents" / "MacOS" / EXECUTABLE).exists():
+        # A build that had to fall back to an ad-hoc signature gets another try at the stable one.
+        if "certificate leaf" not in await _requirement(app):
+            await _sign(app)
         return app
 
     swift = shutil.which("swift")
@@ -405,6 +410,13 @@ async def _sign(app: Path) -> None:
         if keychain.exists():
             with contextlib.suppress(RuntimeError):
                 await _run("security", "lock-keychain", str(keychain))
+
+
+async def _requirement(app: Path) -> str:
+    try:
+        return await _run("codesign", "--display", "--requirements", "-", str(app))
+    except RuntimeError:
+        return ""
 
 
 async def _search_list() -> list[str]:

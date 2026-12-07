@@ -65,3 +65,19 @@ def blocked_app_at(texts: Iterable[dict[str, Any]], x: float, y: float, names: I
     """The text of a blocked app's name within TAP_REACH points of (x, y), if there is one."""
     near = [item for item in texts if math.hypot(float(item["x"]) - x, float(item["y"]) - y) <= TAP_REACH]
     return blocked_app_text(near, names)
+
+
+# Screens where a tap or a Return opens another app. With Bluetooth input the agent moves between
+# apps only through open_app, which checks the bundle id, so it does not act on these.
+SEARCH_SCREEN_LABELS: tuple[str, ...] = ("Siri 제안", "Siri 추천", "Siri Suggestions", "앱 보관함", "App Library")
+HOME_SCREEN_NAMES = 4
+
+
+def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> str | None:
+    """'home screen' or 'search screen' when the text read off the screen looks like one."""
+    captions = [str(item["text"]).strip() for item in texts]
+    if sum(caption.lower() in installed for caption in captions) >= HOME_SCREEN_NAMES:
+        return "home screen"
+    if any(label.lower() in caption.lower() for caption in captions for label in SEARCH_SCREEN_LABELS):
+        return "search screen"
+    return None
