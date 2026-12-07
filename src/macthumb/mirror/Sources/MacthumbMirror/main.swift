@@ -282,9 +282,39 @@ final class PhoneView: NSView {
     }
 }
 
+// The pause switch: a small rounded word button that turns red while paused.
+final class PauseButton: NSButton {
+    var paused = false {
+        didSet {
+            title = paused ? localized("재개", "Resume") : localized("멈춤", "Pause")
+            toolTip = paused
+                ? localized("에이전트 조작 다시 허용", "Let the agent control the phone again")
+                : localized("에이전트 조작 멈추기", "Stop the agent from controlling the phone")
+            needsDisplay = true
+        }
+    }
+
+    private var label: NSAttributedString {
+        NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: paused ? .semibold : .medium),
+            .foregroundColor: paused ? NSColor.white : NSColor.labelColor,
+        ])
+    }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: ceil(label.size().width) + 20, height: 20) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let fill = paused ? Mode.paused.color : NSColor.labelColor.withAlphaComponent(0.12)
+        (isHighlighted ? fill.blended(withFraction: 0.25, of: .black) ?? fill : fill).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+        let text = label, size = text.size()
+        text.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
+    }
+}
+
 final class TopBar: NSView {
     let lights: [NSButton]
-    let pauseButton = NSButton()
+    let pauseButton = PauseButton()
     let shotButton = NSButton()
     var subtitle = NSAttributedString() { didSet { needsDisplay = true } }
     private var hoveringLights = false
@@ -295,15 +325,15 @@ final class TopBar: NSView {
         let mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         lights = [.closeButton, .miniaturizeButton, .zoomButton].compactMap { NSWindow.standardWindowButton($0, for: mask) }
         super.init(frame: frame)
-        for button in [pauseButton, shotButton] {
-            button.isBordered = false
-            button.imagePosition = .imageOnly
-            button.contentTintColor = .labelColor
-            button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-        }
+        pauseButton.isBordered = false
+        pauseButton.paused = false
+        shotButton.isBordered = false
+        shotButton.imagePosition = .imageOnly
+        shotButton.contentTintColor = .labelColor
+        shotButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         shotButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
         shotButton.setAccessibilityLabel(localized("스크린샷", "Screenshot"))
-        shotButton.toolTip = localized("폰 화면을 데스크톱에 저장", "Save the phone screen to the Desktop")
+        shotButton.toolTip = localized("스크린샷을 데스크톱에 저장", "Save a screenshot to the Desktop")
         (lights + [pauseButton, shotButton]).forEach(addSubview)
     }
 
@@ -328,7 +358,8 @@ final class TopBar: NSView {
     }
 
     private var capsule: CGRect {
-CGRect(x: bounds.maxX - 18 - 68, y: bounds.midY - 14, width: 68, height: 28)
+        let width = pauseButton.intrinsicContentSize.width + 40
+        return CGRect(x: bounds.maxX - 18 - width, y: bounds.midY - 14, width: width, height: 28)
     }
 
     override func layout() {
@@ -339,7 +370,7 @@ CGRect(x: bounds.maxX - 18 - 68, y: bounds.midY - 14, width: 68, height: 28)
             x += 20
         }
         shotButton.frame = CGRect(x: capsule.maxX - 34, y: capsule.minY, width: 30, height: capsule.height)
-        pauseButton.frame = CGRect(x: capsule.minX + 4, y: capsule.minY, width: 30, height: capsule.height)
+        pauseButton.frame = CGRect(origin: NSPoint(x: capsule.minX + 4, y: capsule.midY - 10), size: pauseButton.intrinsicContentSize)
         updateTrackingAreas()
     }
 
@@ -599,12 +630,10 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         subtitle.addAttribute(.font, value: NSFont.systemFont(ofSize: 11), range: NSRange(location: 0, length: subtitle.length))
         shell.bar.subtitle = subtitle
 
-        let pause = shell.bar.pauseButton
-        pause.setAccessibilityLabel(mode == .paused ? localized("재개", "Resume") : localized("멈춤", "Pause"))
-        pause.image = NSImage(systemSymbolName: mode == .paused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
-        pause.toolTip = mode == .paused
-            ? localized("에이전트가 다시 폰을 쓰게 해요", "Let the agent use the phone again")
-            : localized("에이전트가 폰을 못 만지게 멈춰요", "Stop the agent from touching the phone")
+        // The word changes width, so the capsule around it is laid out again.
+        shell.bar.pauseButton.paused = mode == .paused
+        shell.bar.needsLayout = true
+        shell.bar.needsDisplay = true
         NSApp.applicationIconImage = dockIcon(mode.color)
     }
 }
