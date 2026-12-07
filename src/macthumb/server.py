@@ -27,9 +27,9 @@ T = TypeVar("T")
 
 
 def make_service(backend: PhoneBackend, *, extra_blocked: Iterable[str] = ()) -> PhoneAgentService:
-    # agent-iphone's own allow_control switch would also block open_app and home.
-    # macthumb gates control by which tools build_server exposes instead, and keeps
-    # agent-iphone's app blocklist with strict_block so no caller can override it.
+    # macthumb always exposes control, so agent-iphone's allow_control switch stays on.
+    # The guard rails are agent-iphone's app blocklist with strict_block, so no caller
+    # can override it, plus build_server's sensitive-screen check before tap and type_text.
     policy = ControlPolicy(
         allow_control=True,
         strict_block=True,
@@ -45,7 +45,7 @@ async def _call(step: Awaitable[T]) -> T:
         raise ToolError(f"{exc.code}: {exc.message}") from exc
 
 
-def build_server(service: PhoneAgentService, *, allow_control: bool) -> MCPServer:
+def build_server(service: PhoneAgentService) -> MCPServer:
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[None]:
         try:
@@ -89,9 +89,6 @@ def build_server(service: PhoneAgentService, *, allow_control: bool) -> MCPServe
         """Go to the home screen."""
         await _call(service.act("home"))
         return {"pressed": "home"}
-
-    if not allow_control:
-        return server
 
     async def guard_screen() -> None:
         tree = await _call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))

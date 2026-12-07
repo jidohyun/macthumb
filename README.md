@@ -19,19 +19,12 @@ uvx agent-iphone doctor
 
 ## Tools
 
-By default the server can look and navigate, but not touch:
-
 | Tool | What it does |
 | --- | --- |
 | `screenshot` | The current screen as a JPEG, sized in screen points |
 | `ui_tree` | Labels and roles of the elements on screen (any language) |
 | `open_app` | Opens an app by bundle id, e.g. `com.apple.mobilenotes` |
 | `home` | Goes to the home screen |
-
-Start it with `--allow-control` to add:
-
-| Tool | What it does |
-| --- | --- |
 | `tap` | Taps at `(x, y)` in points, read straight off the screenshot |
 | `type_text` | Types into the focused field. Korean and other non-Latin text work, because the text is pasted through the iPhone pasteboard. That replaces whatever you had copied on the phone. |
 
@@ -45,12 +38,6 @@ Start it with `--allow-control` to add:
 
 ```sh
 claude mcp add macthumb -- uvx --from git+https://github.com/jidohyun/macthumb macthumb mcp
-```
-
-To let Claude tap and type as well:
-
-```sh
-claude mcp add macthumb -- uvx --from git+https://github.com/jidohyun/macthumb macthumb mcp --allow-control
 ```
 
 ## Use it from OmO
@@ -68,8 +55,6 @@ Add this to `mcpServers` in `~/.omo/agent/mcp.json` and start a new session:
   }
 }
 ```
-
-Append `"--allow-control"` to `args` to enable `tap` and `type_text`.
 
 ## Develop
 
