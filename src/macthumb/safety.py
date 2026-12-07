@@ -65,13 +65,18 @@ def blocked_app_text(texts: Iterable[dict[str, Any]], names: Iterable[str]) -> s
 # apps only through open_app, which checks the bundle id, so it does not act on these.
 # A dialog asking to leave for another app ("Open in “Authy”?", "‘우리WON’에서 열겠습니까?").
 OPEN_ELSEWHERE_LABELS: tuple[str, ...] = ("에서 열기", "에서 열겠습니까", "open in", "open this page in")
+# The AssistiveTouch menu (the pointer needs AssistiveTouch on): from it one tap reaches the app
+# switcher or another app. Two of these together mark it; one alone can be a Settings row.
+ASSISTIVE_TOUCH_MENU_LABELS: tuple[str, ...] = (
+    "알림 센터", "제어 센터", "앱 전환기", "notification center", "control center", "app switcher",
+)
 SEARCH_SCREEN_LABELS: tuple[str, ...] = ("Siri 제안", "Siri 추천", "Siri Suggestions", "앱 보관함", "App Library")
 HOME_SCREEN_NAMES = 4
 
 
 def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> str | None:
     """What the screen is when it is one the agent must not act on: the home screen, a search screen,
-    or a prompt to open another app."""
+    a prompt to open another app, or the AssistiveTouch menu."""
     captions = [str(item["text"]).strip() for item in texts]
     if sum(caption.lower() in installed for caption in captions) >= HOME_SCREEN_NAMES:
         return "home screen"
@@ -79,4 +84,6 @@ def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> s
         return "search screen"
     if any(label in caption.lower() for caption in captions for label in OPEN_ELSEWHERE_LABELS):
         return "prompt to open another app"
+    if sum(caption.lower() in ASSISTIVE_TOUCH_MENU_LABELS for caption in captions) >= 2:
+        return "AssistiveTouch menu"
     return None

@@ -220,7 +220,9 @@ async def test_bluetooth_taps_only_while_the_link_is_ready():
     backend = MockPhoneBackend()
     mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
     window = mirror._writer = AckingWindow(mirror)
-    server = build_server(make_service(backend), mirror)
+    service = make_service(backend)
+    service.policy.min_action_interval_ms = 0  # open_app runs again right after a refused tap
+    server = build_server(service, mirror)
     await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
 
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
@@ -300,10 +302,10 @@ async def test_bluetooth_tap_refused_anywhere_while_a_blocked_app_is_named_on_sc
 
 
 @pytest.mark.anyio
-async def test_agent_tap_that_leads_out_of_the_app_goes_home_and_locks():
+async def test_agent_tap_that_opens_the_assistive_touch_menu_goes_home_and_locks():
     mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
     window = mirror._writer = AckingWindow(mirror)
-    window.after_hid = [{"text": "‘우리WON’에서 열겠습니까?", "x": 195, "y": 400}]
+    window.after_hid = [{"text": label, "x": 195, "y": 300 + 60 * i} for i, label in enumerate(["알림 센터", "기기", "제어 센터", "홈"])]
     mirror.handle({"type": "bluetooth", "state": "ready"})
     server = build_server(make_service(BankInstalledBackend()), mirror)
     await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
