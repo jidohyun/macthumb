@@ -131,9 +131,9 @@ async def test_unplugging_the_phone_ends_running_and_queued_calls_at_once(monkey
 @pytest.mark.anyio
 async def test_phone_link_keeps_its_phone_prefers_usb_and_rides_out_one_missed_wifi_browse(monkeypatch):
     def device(serial):
-        return SimpleNamespace(serial=serial, is_usb=True, matches_udid=lambda udid: udid == serial)
+        return SimpleNamespace(serial=serial, is_usb=True, matches_udid=lambda udid: udid.replace("-", "") == serial.replace("-", ""))
 
-    usb = [device("phone")]
+    usb = [device("00008110000A")]
     advertised = [ServiceInstance("p", None, 49152, [Address("fe80::1", "en0"), Address("10.0.0.7", "en0")],
                                   {"identifier": "x", "authTag": "y"})]
     shown = {"usb": usb, "wifi": advertised}
@@ -148,12 +148,12 @@ async def test_phone_link_keeps_its_phone_prefers_usb_and_rides_out_one_missed_w
     monkeypatch.setattr(link_module.usbmux, "list_devices", list_devices)
     monkeypatch.setattr(link_module, "iter_browse_remotepairing", browse)
     monkeypatch.setattr(link_module, "iter_remote_pair_records_by_identifier",
-                        lambda: [("phone", None, {link_module.PEER_ALT_IRK_KEY: b"k" * 16})])
+                        lambda: [("00008110-000A", None, {link_module.PEER_ALT_IRK_KEY: b"k" * 16})])
     monkeypatch.setattr(link_module, "validate_auth_tag", lambda irk, identifier, tag: True)
     link = PhoneLink(CoreDeviceBackend())
 
     seen = [await link.find()]
-    shown["usb"] = [device("other"), device("phone")]
+    shown["usb"] = [device("other"), device("00008110000A")]
     seen.append(await link.find())
     shown["usb"] = []
     seen.append(await link.find())
@@ -162,5 +162,5 @@ async def test_phone_link_keeps_its_phone_prefers_usb_and_rides_out_one_missed_w
     shown["wifi"] = []
     seen += [await link.find(), await link.find()]
 
-    assert seen == [Route("usb", "phone"), Route("usb", "phone"), Route("wifi", "phone", "10.0.0.7", 49152), Route("wifi", "phone", "10.0.0.7", 49152),
-                    Route("wifi", "phone", "10.0.0.7", 49152), None]
+    usb_route, wifi_route = Route("usb", "00008110000A"), Route("wifi", "00008110-000A", "10.0.0.7", 49152)
+    assert seen == [usb_route, usb_route, wifi_route, wifi_route, wifi_route, None]

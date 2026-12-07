@@ -81,7 +81,7 @@ class PhoneLink:
         alt_irks = {
             udid: record[PEER_ALT_IRK_KEY]
             for udid, _, record in iter_remote_pair_records_by_identifier()
-            if PEER_ALT_IRK_KEY in record and self._udid in (None, udid)
+            if PEER_ALT_IRK_KEY in record and (self._udid is None or _same_phone(self._udid, udid))
         }
         if not alt_irks:
             return None
@@ -103,6 +103,11 @@ class PhoneLink:
         finally:
             await answers.aclose()
         return None
+
+
+def _same_phone(a: str, b: str) -> bool:
+    # usbmuxd may list a UDID without the dash that pairing records keep.
+    return a.replace("-", "") == b.replace("-", "")
 
 
 def _address_rank(address: Address) -> tuple[int, str]:

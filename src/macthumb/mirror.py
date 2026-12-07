@@ -113,6 +113,7 @@ class Mirror:
             if not job.done():
                 job.cancel()
                 await asyncio.wait({job}, timeout=CANCEL_LIMIT)
+                job.add_done_callback(lambda left: left.cancelled() or left.exception())
         if not finished:
             raise ToolError(SWITCHING if self._switching_to else DISCONNECTED)
         return job.result()
@@ -213,7 +214,7 @@ class Mirror:
             except ConnectionError:
                 return
             except Exception:
-                if not failing and self.link is not None:
+                if not failing and self.link is not None and not self._switching:
                     log.warning("mirror window could not get a screen frame; retrying", exc_info=True)
                 failing = True
             await asyncio.sleep(FAILED_FRAME_INTERVAL if failing else FRAME_INTERVAL)

@@ -105,7 +105,11 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             await asyncio.sleep(PHONE_POLL)
             route = await look(link, current)
             if route != current:
-                await switch(route)
+                try:
+                    await switch(route)
+                except Exception:
+                    log.warning("could not switch the connection to the phone; trying again", exc_info=True)
+                    continue
                 current = route
 
     async def call(step: Awaitable[T]) -> T:
