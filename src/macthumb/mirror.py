@@ -178,9 +178,9 @@ class Mirror:
                     modifiers = list(message.get("modifiers", []))
                     steps = hid.mac_key(code, modifiers)
                     switches_language = code == hid.MAC_CAPS_LOCK or (code == hid.MAC_SPACE and modifiers == ["control"])
-                # A tap or a Command shortcut (Spotlight, app switching) may bring another app forward.
-                if message["type"] == "tap" or "command" in message.get("modifiers", []):
-                    self.navigation_locked = True
+                # Any tap or key from the person may bring another app forward (a link, Return,
+                # Spotlight), so the agent waits for its next open_app.
+                self.navigation_locked = True
                 if steps:
                     sending = self.bluetooth == "ready"
                     try:
@@ -336,6 +336,7 @@ class Mirror:
             self._writer = None
             if self.bluetooth is not None:
                 self.bluetooth = "waiting"
+                self.navigation_locked = True
             for reply in self._replies.values():
                 if not reply.done():
                     reply.set_exception(ToolError("WINDOW_CLOSED: the macthumb window closed before it answered."))

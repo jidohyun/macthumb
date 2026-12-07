@@ -226,6 +226,7 @@ async def test_bluetooth_taps_only_while_the_link_is_ready():
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
         await server.call_tool("tap", {"x": 100, "y": 200})
     mirror.handle({"type": "bluetooth", "state": "ready"})
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
     await server.call_tool("tap", {"x": 100, "y": 200})
     mirror.handle({"type": "bluetooth", "state": "waiting"})
     with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
@@ -234,7 +235,7 @@ async def test_bluetooth_taps_only_while_the_link_is_ready():
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
         await server.call_tool("tap", {"x": 100, "y": 200})
 
-    assert [a["action"] for a in backend.actions] == ["launch_app", "launch_app"]
+    assert [a["action"] for a in backend.actions] == ["launch_app"] * 3
     assert [kind for kind in window.sent if kind in ("connect", "hid")] == ["connect", "hid", "connect"]
 
 
@@ -309,6 +310,39 @@ async def test_agent_tap_that_leads_out_of_the_app_goes_home_and_locks():
 
     with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
         await server.call_tool("tap", {"x": 60, "y": 400})
+
+    assert window.sent.count("hid") == 2
+    assert mirror.navigation_locked
+
+
+@pytest.mark.anyio
+async def test_cancelled_agent_tap_locks_agent_input():
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror, acks=False)
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    server = build_server(make_service(MockPhoneBackend()), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
+
+    tap = asyncio.ensure_future(server.call_tool("tap", {"x": 60, "y": 400}))
+    await asyncio.wait_for(window.got_hid.wait(), 5)
+    tap.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tap
+
+    assert mirror.navigation_locked
+
+
+@pytest.mark.anyio
+async def test_return_that_leads_out_of_the_app_goes_home_and_locks():
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror)
+    window.after_hid = [{"text": "‘우리WON’에서 열겠습니까?", "x": 195, "y": 400}]
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    server = build_server(make_service(BankInstalledBackend()), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
+
+    with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
+        await server.call_tool("type_text", {"text": "notes\n", "keyboard": "en"})
 
     assert window.sent.count("hid") == 2
     assert mirror.navigation_locked

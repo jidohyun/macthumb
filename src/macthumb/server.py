@@ -229,6 +229,14 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         found = blocked_app_text(texts, names)
         return None if found is None else f"the tap led to {found!r}"
 
+    async def go_home_if_it_left() -> None:
+        """After an agent tap or Return over Bluetooth: home and lock if the screen left the app."""
+        why = await left_the_app()
+        if why is not None:
+            mirror.navigation_locked = True
+            await mirror.press(hid.HOME)
+            raise ToolError(navigation_refusal(f"{why}, so macthumb went home"))
+
     async def guard_screen() -> None:
         if mirror.bluetooth is not None and mirror.navigation_locked:
             raise ToolError(navigation_refusal("macthumb does not know which app is in front"))
@@ -268,14 +276,16 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             if mirror.bluetooth is None:
                 await call(service.act("tap", x=x, y=y, coord_space="point"))
             else:
-                await mirror.press(hid.tap(x, y, await screen_points()))
+                steps = hid.tap(x, y, await screen_points())
                 # A link, a share sheet or a banner can take a tap into another app, and Bluetooth
-                # cannot tell which app is in front, so the screen is read again right away.
-                why = await left_the_app()
-                if why is not None:
+                # cannot tell which app is in front, so the screen is read again right away. A tap
+                # that failed or was cancelled may still have landed, so it locks too.
+                try:
+                    await mirror.press(steps)
+                    await go_home_if_it_left()
+                except BaseException:
                     mirror.navigation_locked = True
-                    await mirror.press(hid.HOME)
-                    raise ToolError(navigation_refusal(f"{why}, so macthumb went home"))
+                    raise
         return {"tapped": {"x": x, "y": y}}
 
     @server.tool()
@@ -323,13 +333,20 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 mirror.korean = current
             sending = mirror.bluetooth == "ready"
             try:
-                await mirror.press(steps)
+                try:
+                    await mirror.press(steps)
+                except BaseException:
+                    if sending and any(report == hid.keyboard(hid.SPACE, hid.CONTROL) for report, _ in steps):
+                        mirror.korean = None
+                    raise
+                if known:
+                    mirror.korean = korean
+                # Return can send an address or a search that opens another app.
+                if "\n" in text:
+                    await go_home_if_it_left()
             except BaseException:
-                if sending and any(report == hid.keyboard(hid.SPACE, hid.CONTROL) for report, _ in steps):
-                    mirror.korean = None
+                mirror.navigation_locked = True
                 raise
-            if known:
-                mirror.korean = korean
         return {"typed_chars": len(text), "keyboard": {True: "ko", False: "en", None: "unknown"}[mirror.korean]}
 
     return server
