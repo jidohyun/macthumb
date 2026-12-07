@@ -1,11 +1,17 @@
 import AppKit
+import CoreBluetooth
 
 // Wire protocol with the macthumb MCP server: one JSON object per line over the
 // Unix socket passed as --socket.
 //   server -> app: frame {jpeg (base64), width, height in screen points}
 //                  action {action, x?, y?, text?, bundle_id?}, done, refused {action}
 //                  phone {link: "usb" | "wifi" | null when the phone cannot be reached}
-//   app -> server: pause, resume
+//                  with --bluetooth: hid {id, reports: [[hex report, ms to wait after it]]}, connect, cancel
+//                  read {id, jpeg}: the text on that screenshot, for the Bluetooth guard rails
+//   app -> server: hello {pid}, pause, resume
+//                  with --bluetooth: bluetooth {state}, hid-done {id, error or null},
+//                  and what the person does on the phone screen: tap {x, y in points}, key {code, modifiers}
+//                  texts {id, items: [{text, x, y}]} or {id, error}
 // When the socket closes the session is over and the app quits.
 
 enum Mode {
@@ -94,7 +100,11 @@ final class Link {
     }
 
     func send(_ type: String) {
-        guard var data = try? JSONSerialization.data(withJSONObject: ["type": type]) else { return }
+        send(["type": type])
+    }
+
+    func send(_ message: [String: Any]) {
+        guard var data = try? JSONSerialization.data(withJSONObject: message) else { return }
         data.append(0x0A)
         try? handle.write(contentsOf: data)
     }
@@ -131,6 +141,12 @@ final class PhoneView: NSView {
     var pausedNote: String? { didSet { needsDisplay = true } }
     // Covers the dimmed screen while the phone is unplugged or coming back.
     var cover: (title: String, detail: String)? { didSet { needsDisplay = true } }
+    // A standing banner, e.g. how to connect Bluetooth; paused notes and toasts go over it.
+    var hint: String? { didSet { needsDisplay = true } }
+    // Set with --bluetooth: the person's clicks and keys on the phone screen go to the phone.
+    var onTap: ((CGPoint) -> Void)?
+    var onKey: ((Int, [String]) -> Void)?
+    private var pressed: CGPoint?
     private var taps: [(point: CGPoint, released: Date?)] = []
     private var bubble: (text: String, released: Date?)?
     private var toast: (text: String, color: NSColor, released: Date?)?
@@ -141,10 +157,46 @@ final class PhoneView: NSView {
     private let toastLife: TimeInterval = 2.5
 
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { onKey != nil }
 
     func showTap(x: Double, y: Double) {
         taps.append((CGPoint(x: x, y: y), nil))
         animate()
+    }
+
+    private func phonePoint(_ event: NSEvent) -> CGPoint? {
+        let point = convert(event.locationInWindow, from: nil)
+        let screen = screenRect
+        guard screen.contains(point) else { return nil }
+        let scale = screen.width / screenSize.width
+        return CGPoint(x: (point.x - screen.minX) / scale, y: (point.y - screen.minY) / scale)
+    }
+
+    // A click on the screen taps the phone; anywhere else it drags the window as before.
+    override func mouseDown(with event: NSEvent) {
+        guard onTap != nil, let point = phonePoint(event) else { return super.mouseDown(with: event) }
+        pressed = point
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let start = pressed else { return super.mouseUp(with: event) }
+        pressed = nil
+        guard let point = phonePoint(event), hypot(point.x - start.x, point.y - start.y) < 10 else { return }
+        taps.append((point, Date()))
+        animate()
+        onTap?(point)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let onKey else { return super.keyDown(with: event) }
+        let names: [(NSEvent.ModifierFlags, String)] = [(.shift, "shift"), (.control, "control"), (.option, "option"), (.command, "command")]
+        onKey(Int(event.keyCode), names.filter { event.modifierFlags.contains($0.0) }.map(\.1))
+    }
+
+    // Caps lock is the 한/영 key on Korean Macs; it switches the phone keyboard's language.
+    override func flagsChanged(with event: NSEvent) {
+        guard let onKey, event.keyCode == 57 else { return super.flagsChanged(with: event) }
+        onKey(57, [])
     }
 
     func showTyping(_ text: String) {
@@ -263,6 +315,8 @@ final class PhoneView: NSView {
             drawToast(toast.text, color: toast.color, alpha: age < 0.7 ? 1 : (1 - age) / 0.3, in: screen, scale: scale)
         } else if let pausedNote {
             drawToast(pausedNote, color: Mode.paused.color, alpha: 1, in: screen, scale: scale)
+        } else if let hint {
+            drawToast(hint, color: Mode.idle.color, alpha: 1, in: screen, scale: scale)
         }
         if let cover {
             drawCover(cover, in: screen)
@@ -458,6 +512,7 @@ final class MirrorWindow: NSWindow {
 
 final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let link: Link
+    private let bluetooth: BluetoothInput?
     private let shell = ShellView()
     private var phone: PhoneView { shell.phone }
     private var window: NSWindow!
@@ -467,8 +522,9 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var phoneLink: String? = "usb"
     private var mode = Mode.idle { didSet { render() } }
 
-    init(link: Link) {
+    init(link: Link, bluetooth: BluetoothInput?) {
         self.link = link
+        self.bluetooth = bluetooth
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -480,8 +536,23 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.terminate(nil)
         }
         link.start()
+        link.send(["type": "hello", "pid": Int(ProcessInfo.processInfo.processIdentifier)])
+        if let bluetooth {
+            phone.onTap = { [weak self] point in self?.link.send(["type": "tap", "x": Double(point.x), "y": Double(point.y)]) }
+            phone.onKey = { [weak self] code, modifiers in self?.link.send(["type": "key", "code": code, "modifiers": modifiers]) }
+            bluetooth.onChange = { [weak self] state in
+                self?.link.send(["type": "bluetooth", "state": state.rawValue])
+                self?.render()
+            }
+            bluetooth.start()
+            window.makeFirstResponder(phone)
+        }
         render()
         window.orderFrontRegardless()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        bluetooth?.stop()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -610,21 +681,24 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // A phone screen frame from the server, sized in screen points.
+    private func show(_ image: NSImage, size: CGSize?) {
+        if let size, size != phone.screenSize {
+            phone.screenSize = size
+            fitWindow(width: window.frame.width)
+        }
+        phone.screenImage = image
+        shell.bar.shotButton.isEnabled = true
+    }
+
     private func handle(_ message: [String: Any]) {
         switch message["type"] as? String {
         case "frame":
             guard let encoded = message["jpeg"] as? String,
                   let data = Data(base64Encoded: encoded),
                   let image = NSImage(data: data) else { return }
-            if let width = message["width"] as? Double, let height = message["height"] as? Double {
-                let size = CGSize(width: width, height: height)
-                if size != phone.screenSize {
-                    phone.screenSize = size
-                    fitWindow(width: window.frame.width)
-                }
-            }
-            phone.screenImage = image
-            shell.bar.shotButton.isEnabled = true
+            let width = message["width"] as? Double, height = message["height"] as? Double
+            show(image, size: width.flatMap { w in height.map { CGSize(width: w, height: $0) } })
         case "phone":
             let next = message["link"] as? String
             if next == nil {
@@ -655,6 +729,34 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if mode != .paused { mode = .idle }
         case "refused":
             phone.pausedNote = localized("멈춤 상태라 에이전트의 조작을 막았어요", "Paused, so the agent's action was blocked")
+        case "hid":
+            let id = message["id"] as? Int ?? 0
+            let steps = (message["reports"] as? [[Any]] ?? []).compactMap { item -> (report: [UInt8], wait: Int)? in
+                guard item.count == 2, let hex = item[0] as? String, let wait = item[1] as? Int else { return nil }
+                return (stride(from: 0, to: hex.count - 1, by: 2).compactMap { offset in
+                    let start = hex.index(hex.startIndex, offsetBy: offset)
+                    return UInt8(hex[start...hex.index(after: start)], radix: 16)
+                }, wait)
+            }
+            let reply: (String?) -> Void = { [weak self] error in
+                self?.link.send(["type": "hid-done", "id": id, "error": error ?? NSNull()])
+            }
+            if let bluetooth { bluetooth.send(steps, done: reply) } else { reply("Bluetooth input is not on") }
+        case "connect":
+            bluetooth?.connect()
+        case "cancel":
+            bluetooth?.cancel()
+        case "read":
+            let id = message["id"] as? Int ?? 0
+            let reply: ([[String: Any]]?) -> Void = { [weak self] items in
+                self?.link.send(items.map { ["type": "texts", "id": id, "items": $0] } ?? ["type": "texts", "id": id, "error": "no screen to read"])
+            }
+            if let encoded = message["jpeg"] as? String, let data = Data(base64Encoded: encoded),
+               let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                recognizeText(image, size: CGSize(width: image.width, height: image.height), done: reply)
+            } else {
+                reply(nil)
+            }
         default:
             break
         }
@@ -675,6 +777,8 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let phoneLink {
             word += phoneLink == "wifi" ? " · Wi-Fi" : " · USB"
         }
+        if let bluetooth, bluetooth.state == .ready { word += localized(" · 블루투스", " · Bluetooth") }
+        phone.hint = bluetooth.flatMap(bluetoothHint)
         let subtitle = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color])
         subtitle.append(NSAttributedString(string: word, attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
         subtitle.addAttribute(.font, value: NSFont.systemFont(ofSize: 11), range: NSRange(location: 0, length: subtitle.length))
@@ -685,6 +789,21 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shell.bar.needsLayout = true
         shell.bar.needsDisplay = true
         NSApp.applicationIconImage = dockIcon(color)
+    }
+
+    private func bluetoothHint(_ bluetooth: BluetoothInput) -> String? {
+        switch bluetooth.state {
+        case .ready: return nil
+        case .connecting: return localized("블루투스로 연결하는 중", "Connecting over Bluetooth")
+        case .waiting where !bluetooth.paired:
+            return localized("아이폰 설정 > Bluetooth에서 이 Mac을 눌러 주세요", "On the iPhone, tap this Mac in Settings > Bluetooth")
+        case .waiting:
+            return localized("아이폰을 가까이 두고 잠금을 풀어 주세요", "Keep the iPhone near and unlocked")
+        case .off where CBManager.authorization == .denied:
+            return localized("시스템 설정 > 개인정보 보호 및 보안 > Bluetooth에서 macthumb을 허용해 주세요",
+                             "Allow macthumb in System Settings > Privacy & Security > Bluetooth")
+        case .off: return localized("Mac의 블루투스를 켜 주세요", "Turn on Bluetooth on this Mac")
+        }
     }
 }
 
@@ -711,11 +830,12 @@ signal(SIGPIPE, SIG_IGN)
 let arguments = CommandLine.arguments
 guard let flag = arguments.firstIndex(of: "--socket"), flag + 1 < arguments.count,
       let link = Link(path: arguments[flag + 1]) else {
-    FileHandle.standardError.write(Data("usage: MacthumbMirror --socket <path to the macthumb socket>\n".utf8))
+    FileHandle.standardError.write(Data("usage: MacthumbMirror --socket <path to the macthumb socket> [--bluetooth <iPhone address>]\n".utf8))
     exit(2)
 }
+let bluetooth = arguments.firstIndex(of: "--bluetooth").flatMap { $0 + 1 < arguments.count ? BluetoothInput(target: arguments[$0 + 1]) : nil }
 let app = NSApplication.shared
-let delegate = MirrorApp(link: link)
+let delegate = MirrorApp(link: link, bluetooth: bluetooth)
 app.delegate = delegate
 app.setActivationPolicy(.regular)
 app.run()

@@ -5,6 +5,10 @@ let package = Package(
     name: "MacthumbMirror",
     platforms: [.macOS(.v13)],
     targets: [
-        .executableTarget(name: "MacthumbMirror", path: "Sources/MacthumbMirror"),
+        .executableTarget(
+            name: "MacthumbMirror",
+            path: "Sources/MacthumbMirror",
+            linkerSettings: ["IOBluetooth", "CoreBluetooth", "Vision"].map { .linkedFramework($0) }
+        ),
     ]
 )

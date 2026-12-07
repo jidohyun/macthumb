@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import AsyncIterator, Awaitable, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from agent_iphone.backend import PhoneBackend
 from agent_iphone.policy import ControlPolicy, ControlPolicyError
@@ -17,9 +17,10 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PILImage
 
+from macthumb import hid
 from macthumb.link import Link, Route
 from macthumb.mirror import Mirror
-from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, sensitive_label
+from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_text, navigation_screen, sensitive_label
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ GUARD_MAX_ELEMENTS = 40
 MIRROR_FRAME_SCALE = 2
 PHONE_POLL = 1.0
 CLOSE_LIMIT = 5.0
+AFTER_TAP_SETTLE = 0.8
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
@@ -144,10 +146,15 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
 
     @server.tool()
     async def ui_tree(max_elements: int = 60) -> dict[str, Any]:
-        """Read the accessibility labels and roles of the foreground screen."""
+        """Read the accessibility labels and roles of the foreground screen. With `--input bt` it reads
+        the screen's text instead, each piece with its center in points."""
         async with mirror.step("ui_tree", control=False):
-            tree = await call(service.ax_elements(max_elements=max_elements))
-        elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
+            if mirror.bluetooth is None:
+                tree = await call(service.ax_elements(max_elements=max_elements))
+                elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
+            else:
+                found = (await read_screen())[:max_elements]
+                elements = [{"label": t["text"], "role": "text", "x": round(t["x"]), "y": round(t["y"])} for t in found]
         return {"count": len(elements), "elements": elements}
 
     @server.tool()
@@ -156,18 +163,90 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         authenticator and password apps are refused."""
         async with mirror.step("open_app", control=True, bundle_id=bundle_id):
             await call(service.act("launch_app", bundle_id=bundle_id))
+            mirror.navigation_locked = False
         return {"opened": bundle_id}
 
     @server.tool()
     async def home() -> dict[str, Any]:
         """Go to the home screen."""
         async with mirror.step("home", control=True):
-            await call(service.act("home"))
+            if mirror.bluetooth is None:
+                await call(service.act("home"))
+            else:
+                mirror.navigation_locked = True
+                await mirror.press(hid.HOME)
         return {"pressed": "home"}
 
+    async def screen_points() -> tuple[int, int]:
+        if mirror.screen is None:
+            mirror.screen = (await mirror.guard(capture_jpeg(service)))[1]
+        return mirror.screen
+
+    blocked: tuple[list[str], set[str]] | None = None
+
+    async def blocked_apps() -> tuple[list[str], set[str]]:
+        """Names of the installed apps the policy blocks, and of every installed app, looked up once."""
+        nonlocal blocked
+        if blocked is not None:
+            return blocked
+        try:
+            listed = await call(service.list_apps())
+        except ToolError as exc:
+            raise ToolError(
+                f"SCREEN_UNREADABLE: macthumb could not read the installed apps to guard this action ({exc}). Try again."
+            ) from exc
+        prefixes = tuple(prefix.lower() for prefix in service.policy.blocked_bundle_prefixes)
+        apps = listed.get("apps", [])
+        if not apps:
+            raise ToolError("SCREEN_UNREADABLE: the phone reported no installed apps, so macthumb will not act. Try again.")
+        names = [str(app.get("name", "")) for app in apps if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
+        installed = {str(app.get("name", "")).strip().lower() for app in apps if app.get("name")}
+        blocked = (names, installed)
+        return blocked
+
+    async def read_screen() -> list[dict[str, Any]]:
+        # Bluetooth input reads the screen as text, never through accessibility, which moves focus.
+        jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
+        return await mirror.read_text(jpeg)
+
+    def navigation_refusal(why: str) -> str:
+        return (
+            f"BLOCKED_NAVIGATION: {why}. With --input bt the agent moves between apps only with open_app, "
+            "which checks the app before opening it: call open_app with the bundle id of the app to use."
+        )
+
+    async def left_the_app() -> str | None:
+        """After an agent tap over Bluetooth: why the screen no longer looks like the app it opened."""
+        await asyncio.sleep(AFTER_TAP_SETTLE)
+        try:
+            texts = await read_screen()
+            names, installed = await blocked_apps()
+        except ToolError as exc:
+            return f"the screen could not be read after the tap ({exc})"
+        screen = navigation_screen(texts, installed)
+        if screen is not None:
+            return f"the tap led to the {screen}"
+        found = blocked_app_text(texts, names)
+        return None if found is None else f"the tap led to {found!r}"
+
+    async def go_home_if_it_left() -> None:
+        """After an agent tap or Return over Bluetooth: home and lock if the screen left the app."""
+        why = await left_the_app()
+        if why is not None:
+            mirror.navigation_locked = True
+            await mirror.press(hid.HOME)
+            raise ToolError(navigation_refusal(f"{why}, so macthumb went home"))
+
     async def guard_screen() -> None:
-        tree = await call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))
-        captions = [str(item.get("caption") or item.get("label") or "") for item in tree["elements"]]
+        if mirror.bluetooth is not None and mirror.navigation_locked:
+            raise ToolError(navigation_refusal("macthumb does not know which app is in front"))
+        texts: list[dict[str, Any]] = []
+        if mirror.bluetooth is None:
+            tree = await call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))
+            captions = [str(item.get("caption") or item.get("label") or "") for item in tree["elements"]]
+        else:
+            texts = await read_screen()
+            captions = [str(item["text"]) for item in texts]
         if not any(captions):
             raise ToolError("SCREEN_UNREADABLE: the screen's labels could not be read, so macthumb will not act on it.")
         label = sensitive_label(captions)
@@ -176,22 +255,98 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 f"BLOCKED_SENSITIVE_SCREEN: {label!r} is on screen. "
                 "macthumb does not tap or type on account, sign-in or passcode screens."
             )
+        if mirror.bluetooth is None:
+            return
+        names, installed = await blocked_apps()
+        screen = navigation_screen(texts, installed)
+        if screen is not None:
+            raise ToolError(navigation_refusal(f"this is the {screen}"))
+        found = blocked_app_text(texts, names)
+        if found is not None:
+            raise ToolError(
+                f"BLOCKED_SENSITIVE_APP: {found!r} is on screen. "
+                "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
+            )
 
     @server.tool()
     async def tap(x: float, y: float) -> dict[str, Any]:
         """Tap at (x, y) in screen points, measured on the latest screenshot image."""
         async with mirror.step("tap", control=True, x=x, y=y):
             await guard_screen()
-            await call(service.act("tap", x=x, y=y, coord_space="point"))
+            if mirror.bluetooth is None:
+                await call(service.act("tap", x=x, y=y, coord_space="point"))
+            else:
+                steps = hid.tap(x, y, await screen_points())
+                # A link, a share sheet or a banner can take a tap into another app, and Bluetooth
+                # cannot tell which app is in front, so the screen is read again right away. A tap
+                # that failed or was cancelled may still have landed, so it locks too.
+                try:
+                    await mirror.press(steps)
+                    await go_home_if_it_left()
+                except BaseException:
+                    mirror.navigation_locked = True
+                    raise
         return {"tapped": {"x": x, "y": y}}
 
     @server.tool()
-    async def type_text(text: str) -> dict[str, Any]:
+    async def type_text(text: str, keyboard: Literal["ko", "en"] | None = None) -> dict[str, Any]:
         """Type text into the focused field. Any language works: the text is pasted through
-        the iPhone pasteboard, which it replaces."""
+        the iPhone pasteboard, which it replaces.
+
+        When macthumb runs with `--input bt` the text is typed as key presses instead, so only
+        Hangul and US keyboard characters work, and macthumb switches the phone's keyboard between
+        Korean and English as the text needs (it expects exactly those two hardware keyboard
+        languages). macthumb does not know the phone keyboard's language at first, so the first
+        text with letters needs `keyboard`: the language the phone keyboard is in now. Pass it
+        again whenever a screenshot shows letters came out in the other language."""
         async with mirror.step("type_text", control=True, text=text):
+            if mirror.bluetooth is None:
+                await guard_screen()
+                await call(service.act("type_text", text=text))
+                return {"typed_chars": len(text)}
+            known = keyboard is not None or mirror.korean is not None
+            current = (keyboard == "ko") if keyboard is not None else mirror.korean
+            if current is None:
+                if any(ch.isalpha() for ch in text):
+                    raise ToolError(
+                        "KEYBOARD_LANGUAGE_UNKNOWN: macthumb does not know which language the phone keyboard is in "
+                        "(it is not told at the start, and a switch may have been cut off). Take a screenshot and "
+                        "pass keyboard='ko' or 'en' with the language it is in now."
+                    )
+                current = False
+            try:
+                steps, korean = hid.type_text(text, current)
+            except ValueError as exc:
+                raise ToolError(f"UNSUPPORTED_TEXT: {exc}. Nothing was typed.") from exc
+            if "://" in text:
+                raise ToolError(navigation_refusal("a link typed here could open another app"))
             await guard_screen()
-            await call(service.act("type_text", text=text))
-        return {"typed_chars": len(text)}
+            names, _ = await blocked_apps()
+            # Typed into a search field and sent with Return, a blocked app's name would open it.
+            named = blocked_app_text([{"text": text}], names)
+            if named is not None:
+                raise ToolError(
+                    f"BLOCKED_SENSITIVE_APP: the text names {named!r}. "
+                    "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
+                )
+            if keyboard is not None:
+                mirror.korean = current
+            sending = mirror.bluetooth == "ready"
+            try:
+                try:
+                    await mirror.press(steps)
+                except BaseException:
+                    if sending and any(report == hid.keyboard(hid.SPACE, hid.CONTROL) for report, _ in steps):
+                        mirror.korean = None
+                    raise
+                if known:
+                    mirror.korean = korean
+                # Return can send an address or a search that opens another app.
+                if "\n" in text:
+                    await go_home_if_it_left()
+            except BaseException:
+                mirror.navigation_locked = True
+                raise
+        return {"typed_chars": len(text), "keyboard": {True: "ko", False: "en", None: "unknown"}[mirror.korean]}
 
     return server

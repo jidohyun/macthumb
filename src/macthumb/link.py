@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import platform
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -17,11 +19,14 @@ from agent_iphone.backend import DEFAULT_WIFI_PORT, CoreDeviceBackend, pair_wifi
 from pymobiledevice3 import usbmux
 from pymobiledevice3.bonjour import Address, ServiceInstance, iter_browse_remotepairing
 from pymobiledevice3.exceptions import ConnectionFailedToUsbmuxdError
+from pymobiledevice3.lockdown import UsbmuxLockdownClient, create_using_usbmux
 from pymobiledevice3.pair_records import iter_remote_pair_records_by_identifier
 from pymobiledevice3.remote.siphash import validate_auth_tag
 from pymobiledevice3.remote.tunnel_service import PEER_ALT_IRK_KEY, PairableHostInfo, serve_pairable_host
 
 WIFI_BROWSE_SECONDS = 2.0
+# AssistiveTouch shows the pointer that Bluetooth taps move; this is the switch a Mac may set over USB.
+ASSISTIVE_TOUCH = {"domain": "com.apple.Accessibility", "key": "AssistiveTouchEnabledByiTunes"}
 
 log = logging.getLogger(__name__)
 
@@ -146,3 +151,27 @@ async def pair(udid: str | None) -> str:
     )
     result = await serve_pairable_host(PairableHostInfo(name=platform.node()), pin_callback=show_code)
     return f"Paired over Wi-Fi with {result.peer_device.name}."
+
+
+@asynccontextmanager
+async def _usb_lockdown(udid: str | None) -> AsyncIterator[UsbmuxLockdownClient]:
+    lockdown = await create_using_usbmux(serial=udid, autopair=False)
+    try:
+        yield lockdown
+    finally:
+        await lockdown.close()
+
+
+async def prepare_bluetooth(udid: str | None) -> tuple[str, bool]:
+    """Over USB: returns the phone's Bluetooth address and whether AssistiveTouch was on, turning it on."""
+    async with _usb_lockdown(udid) as lockdown:
+        address = str(await lockdown.get_value(key="BluetoothAddress"))
+        was_on = bool(await lockdown.get_value(**ASSISTIVE_TOUCH))
+        if not was_on:
+            await lockdown.set_value(True, **ASSISTIVE_TOUCH)
+    return address, was_on
+
+
+async def set_assistive_touch(udid: str | None, on: bool) -> None:
+    async with _usb_lockdown(udid) as lockdown:
+        await lockdown.set_value(on, **ASSISTIVE_TOUCH)
