@@ -15,14 +15,20 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
+import secrets
 import shutil
+import signal
 import sys
 import tempfile
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from mcp.server.mcpserver.exceptions import ToolError
+
+from macthumb import hid
 
 log = logging.getLogger(__name__)
 
@@ -32,13 +38,20 @@ EXECUTABLE = "MacthumbMirror"
 FRAME_INTERVAL = 0.7
 FAILED_FRAME_INTERVAL = 3.0
 CANCEL_LIMIT = 1.0
+SIGNING_NAME = "macthumb local signing"
+PERSON_INPUT_STALE = 1.0
 
 DISCONNECTED = (
     "DEVICE_DISCONNECTED: the iPhone is not reachable: it is not plugged in by USB and was not found on Wi-Fi. "
     "Ask the person to plug it in (or put it on this Mac's Wi-Fi if they ran `macthumb pair`). "
     "macthumb reconnects by itself, so try again once they have."
 )
-SWITCHING = "PHONE_RECONNECTING: macthumb is switching between USB and Wi-Fi to reach the iPhone. Try again now."
+
+BLUETOOTH_NOT_CONNECTED = (
+    "BLUETOOTH_NOT_CONNECTED: taps and typing go over Bluetooth, and the iPhone is not connected to this Mac "
+    "that way right now. The first time, ask the person to open Settings > Bluetooth on the iPhone and tap this Mac; "
+    "after that keep the phone near and unlocked. The macthumb window shows when it is connected."
+)
 
 Capture = Callable[[], Awaitable[tuple[bytes, tuple[int, int]]]]
 AppSource = Callable[[], Awaitable[Path]]
@@ -50,11 +63,22 @@ class Mirror:
 
     `link` is how the phone is reached right now ("usb", "wifi") or None when it is not.
     Without an app source there is no window, and only the switch and the gate are used.
+    With a `bluetooth` address the app also acts as a Bluetooth keyboard and pointer for that
+    phone; `bluetooth` then holds the link's state as the app reports it ("ready" once usable).
     """
 
-    def __init__(self, app: AppSource | None = None) -> None:
+    def __init__(self, app: AppSource | None = None, bluetooth: str | None = None) -> None:
         self.paused = False
         self.link: str | None = "usb"
+        self.bluetooth: str | None = "waiting" if bluetooth else None
+        self.screen: tuple[int, int] | None = None
+        # The phone keyboard's language as far as macthumb knows: None at first (iOS remembers the last
+        # one) and after a switch may have been cut off.
+        self.korean: bool | None = None
+        self._target = bluetooth
+        self._app_pid: int | None = None
+        self._replies: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._last_id = 0
         self._switching = False
         self._switching_to: str | None = None
         self._relinked = asyncio.Event()
@@ -67,10 +91,79 @@ class Mirror:
         self._tasks: set[asyncio.Task[None]] = set()
 
     def handle(self, message: dict[str, Any]) -> None:
-        if message.get("type") == "pause":
+        kind = message.get("type")
+        if kind == "pause":
             self.paused = True
-        elif message.get("type") == "resume":
+        elif kind == "resume":
             self.paused = False
+        elif kind == "bluetooth" and self.bluetooth is not None:
+            self.bluetooth = str(message.get("state"))
+        elif kind in ("hid-done", "texts"):
+            reply = self._replies.get(message.get("id", -1))
+            if reply is not None and not reply.done():
+                reply.set_result(message)
+        elif kind == "hello":
+            self._app_pid = int(message.get("pid", 0)) or None
+        elif kind in ("tap", "key"):
+            self._spawn(self._person(message, time.monotonic()))
+
+    async def _request(self, message: dict[str, Any], timeout: float) -> dict[str, Any]:
+        self._last_id += 1
+        request = self._last_id
+        reply = self._replies[request] = asyncio.get_running_loop().create_future()
+        self._send({**message, "id": request})
+        try:
+            return await asyncio.wait_for(reply, timeout)
+        except TimeoutError:
+            self._send({"type": "cancel"})
+            raise ToolError(f"WINDOW_NOT_ANSWERING: the macthumb window did not answer {message['type']}.") from None
+        finally:
+            del self._replies[request]
+
+    async def press(self, steps: list[hid.Step]) -> None:
+        """Has the app write `steps` over Bluetooth, returning once they are all sent."""
+        if self.bluetooth != "ready":
+            self._send({"type": "connect"})
+            raise ToolError(BLUETOOTH_NOT_CONNECTED)
+        reports = [[report.hex(), wait] for report, wait in steps]
+        try:
+            reply = await self._request({"type": "hid", "reports": reports}, 5 + sum(wait for _, wait in steps) / 1000)
+        except BaseException:
+            # Timed out, window gone or the tool call cancelled: the app must not leave a key or button down.
+            self._send({"type": "cancel"})
+            raise
+        if reply.get("error"):
+            raise ToolError(f"BLUETOOTH_ERROR: {reply['error']}")
+
+    async def read_text(self, jpeg: bytes) -> list[dict[str, Any]]:
+        """Text the app recognizes on the screenshot `jpeg`, each with its center in the image's units."""
+        reply = await self._request({"type": "read", "jpeg": base64.b64encode(jpeg).decode()}, 10)
+        if reply.get("error"):
+            raise ToolError(f"SCREEN_UNREADABLE: {reply['error']}")
+        return list(reply["items"])
+
+    async def _person(self, message: dict[str, Any], received: float) -> None:
+        """Sends a tap or key the person made in the window. Pause holds back only the agent."""
+        try:
+            async with self._lock:
+                if time.monotonic() - received > PERSON_INPUT_STALE:
+                    log.info("dropped the person's %s: the screen may have changed while it waited", message["type"])
+                    return
+                if message["type"] == "tap":
+                    if self.screen is None:
+                        return
+                    steps = hid.tap(float(message["x"]), float(message["y"]), self.screen)
+                    switches_language = False
+                else:
+                    code = int(message["code"])
+                    steps = hid.mac_key(code, message.get("modifiers", []))
+                    switches_language = code == hid.MAC_CAPS_LOCK
+                if steps:
+                    await self.press(steps)
+                    if switches_language and self.korean is not None:
+                        self.korean = not self.korean
+        except Exception:
+            log.warning("could not send the person's %s to the phone", message.get("type"), exc_info=True)
 
     @contextlib.asynccontextmanager
     async def step(self, action: str, *, control: bool, **detail: Any) -> AsyncIterator[None]:
@@ -151,6 +244,10 @@ class Mirror:
             try:
                 await asyncio.wait_for(self._process.wait(), timeout=2)
             except TimeoutError:
+                # `open -W` only waits on the app, so the app itself is stopped by its pid.
+                if self._app_pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(self._app_pid, signal.SIGTERM)
                 self._process.terminate()
         if self._socket_dir is not None:
             shutil.rmtree(self._socket_dir, ignore_errors=True)
@@ -172,10 +269,18 @@ class Mirror:
             self._server = await asyncio.start_unix_server(
                 lambda reader, writer: self._serve(capture, reader, writer), socket_path
             )
+            # Through LaunchServices, so macOS asks for Bluetooth and Screen Recording on behalf of
+            # macthumb itself rather than whatever terminal or agent started this server.
             self._process = await asyncio.create_subprocess_exec(
-                str(app / "Contents" / "MacOS" / EXECUTABLE),
+                "open",
+                "-n",
+                "-W",
+                "-a",
+                str(app),
+                "--args",
                 "--socket",
                 socket_path,
+                *(["--bluetooth", self._target] if self._target else []),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -198,6 +303,11 @@ class Mirror:
                     log.warning("mirror window sent a line that is not JSON: %r", line[:80])
         finally:
             self._writer = None
+            if self.bluetooth is not None:
+                self.bluetooth = "waiting"
+            for reply in self._replies.values():
+                if not reply.done():
+                    reply.set_exception(ToolError("WINDOW_CLOSED: the macthumb window closed before it answered."))
 
     async def _stream_frames(self, capture: Capture, writer: asyncio.StreamWriter) -> None:
         failing = False
@@ -208,6 +318,7 @@ class Mirror:
             try:
                 async with self._lock:
                     jpeg, (width, height) = await self.guard(capture())
+                self.screen = (width, height)
                 self._send({"type": "frame", "jpeg": base64.b64encode(jpeg).decode(), "width": width, "height": height})
                 await writer.drain()
                 failing = False
@@ -242,7 +353,7 @@ async def build_app() -> Path:
     (staging / "Contents" / "MacOS").mkdir(parents=True)
     shutil.copy2(scratch / "release" / EXECUTABLE, staging / "Contents" / "MacOS" / EXECUTABLE)
     shutil.copy2(SOURCE_DIR / "Info.plist", staging / "Contents" / "Info.plist")
-    await _run("codesign", "--force", "--sign", "-", str(staging))
+    await _sign(staging)
     app.parent.mkdir(parents=True, exist_ok=True)
     try:
         staging.rename(app)
@@ -253,14 +364,97 @@ async def build_app() -> Path:
     return app
 
 
-async def _run(*command: str) -> None:
+async def _sign(app: Path) -> None:
+    """Signs with macthumb's own certificate so every build has the same code identity, and macOS
+    asks for Bluetooth once instead of after each rebuild. Falls back to an ad-hoc signature."""
+    try:
+        identity, keychain = await _signing_identity()
+        # codesign only finds identities in keychains on the search list, so ours joins it for this
+        # call; an entry a killed run left behind is dropped first.
+        others = [path for path in await _search_list() if path != str(keychain)]
+        await _run("security", "list-keychains", "-d", "user", "-s", *others, str(keychain))
+        try:
+            await _run("codesign", "--force", "--sign", identity, "--keychain", str(keychain), str(app))
+        finally:
+            rest = [path for path in await _search_list() if path != str(keychain)]
+            await _run("security", "list-keychains", "-d", "user", "-s", *rest)
+            await _run("security", "lock-keychain", str(keychain))
+    except Exception:
+        log.warning("signing the mirror app ad hoc; macOS will ask for Bluetooth again after updates", exc_info=True)
+        await _run("codesign", "--force", "--sign", "-", str(app))
+
+
+async def _search_list() -> list[str]:
+    listed = await _run("security", "list-keychains", "-d", "user")
+    return [line.strip().strip('"') for line in listed.splitlines() if line.strip()]
+
+
+async def _security(*commands: str) -> None:
+    """Runs `security` commands read from stdin, so passwords never show up in `ps`."""
+    process = await asyncio.create_subprocess_exec(
+        "security",
+        "-i",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, errors = await process.communicate(("\n".join(commands) + "\n").encode())
+    if process.returncode != 0 or errors.strip():
+        raise RuntimeError(f"security failed: {errors.decode(errors='replace')[-500:]}")
+
+
+async def _signing_identity() -> tuple[str, Path]:
+    """A self-signed code signing identity in a keychain of macthumb's own, made the first time.
+    Its password lives in the login keychain, not in a file."""
+    folder = CACHE_DIR / "signing"
+    keychain = folder / "macthumb.keychain-db"
+    if not keychain.exists():
+        try:
+            await _make_signing_keychain(keychain)
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+    password = (await _run("security", "find-generic-password", "-s", SIGNING_NAME, "-a", str(keychain), "-w")).strip()
+    await _security(f'unlock-keychain -p {password} "{keychain}"')
+    found = await _run("security", "find-identity", "-p", "codesigning", str(keychain))
+    identity = next((line.split()[1] for line in found.splitlines() if SIGNING_NAME in line), None)
+    if identity is None:
+        raise RuntimeError(f"no {SIGNING_NAME!r} identity in {keychain}; delete {folder} to make a new one")
+    return identity, keychain
+
+
+async def _make_signing_keychain(keychain: Path) -> None:
+    keychain.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    keychain.parent.chmod(0o700)
+    password = secrets.token_hex(16)
+    # The system LibreSSL, not a Homebrew OpenSSL 3: `security import` cannot read OpenSSL 3's PKCS#12 files.
+    openssl = "/usr/bin/openssl"
+    with tempfile.TemporaryDirectory() as tmp:
+        key, cert, bundle = (str(Path(tmp) / name) for name in ("key.pem", "cert.pem", "id.p12"))
+        await _run(
+            openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+            "-keyout", key, "-out", cert, "-subj", f"/CN={SIGNING_NAME}",
+            "-addext", "extendedKeyUsage=critical,codeSigning",
+            "-addext", "keyUsage=critical,digitalSignature",
+        )
+        await _run(openssl, "pkcs12", "-export", "-inkey", key, "-in", cert, "-out", bundle, "-passout", "pass:macthumb")
+        await _security(
+            f'add-generic-password -U -s "{SIGNING_NAME}" -a "{keychain}" -w {password}',
+            f'create-keychain -p {password} "{keychain}"',
+            f'set-keychain-settings "{keychain}"',
+        )
+        await _run("security", "import", bundle, "-k", str(keychain), "-P", "macthumb", "-T", "/usr/bin/codesign")
+
+
+async def _run(*command: str) -> str:
     process = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+        stderr=asyncio.subprocess.PIPE,
     )
-    output, _ = await process.communicate()
+    output, errors = await process.communicate()
     if process.returncode != 0:
-        tail = output.decode(errors="replace")[-2000:]
+        tail = (output + errors).decode(errors="replace")[-2000:]
         raise RuntimeError(f"{command[0]} exited with {process.returncode}:\n{tail}")
+    return output.decode(errors="replace")

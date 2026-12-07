@@ -50,6 +50,24 @@ If the phone is unplugged or leaves the Wi-Fi, every tool fails at once with `DE
 
 While the MCP server runs, macthumb also opens a small window in your Dock, shaped like the phone the way Xcode's Simulator is. It shows the phone screen as the agent sees it, a circle where it taps, a bubble with what it types, and a short banner saying what it is doing now. The bar on top holds the window buttons, the agent's state, Pause and a screenshot button that saves the phone screen to your Desktop. Drag the bar to move the window; resizing keeps the phone's proportions. You never have to type anything: the agent starts it, and it closes when the session ends. Press **Pause** (or close the window) to stop the agent, and its next tap, typing, app launch or home press is refused until you press **Resume**. The Dock icon dot is orange while the agent acts, gray while it waits, and red while paused. The window is a native Swift app built from this package the first time it is needed (about 35 seconds on an Apple silicon Mac mini, using the `swift` from the Xcode Command Line Tools, which `git` already requires), and it only talks to the server over a local Unix socket. If it cannot start, macthumb keeps working without it.
 
+## Bluetooth input
+
+```sh
+macthumb mcp --input bt
+```
+
+With `--input bt`, taps, typing and the home button reach the phone over Bluetooth instead: the mirror window presents your Mac to the iPhone as a Bluetooth keyboard with a pointer, the way a Magic Keyboard pairs. The screen still comes over USB.
+
+- The phone must be plugged in by USB when macthumb starts. macthumb reads the phone's Bluetooth address from it, so it never talks to another device, and turns on AssistiveTouch, which shows the pointer. It turns AssistiveTouch back off when it stops if it was off before.
+- Pair once: on the iPhone open Settings > Bluetooth and tap your Mac under Other Devices. The window says so while it waits. macOS asks once whether macthumb may use Bluetooth.
+- Typing works for Hangul (2-set) and US keyboard characters. macthumb switches the phone's keyboard between Korean and English with Ctrl+Space as the text needs, which assumes the phone has exactly two hardware keyboard languages, Korean and English. macthumb does not know which one the phone starts in, so the first text with letters needs `keyboard` (`ko` or `en`).
+- You can use the phone from the window too: click on the screen to tap, and type while the window is in front. Caps lock (한/영) switches the phone's keyboard language. Pause stops only the agent, not you.
+- The window is signed with a certificate macthumb makes for itself in its own keychain (`~/Library/Caches/macthumb/signing`), so updates do not ask for Bluetooth again.
+
+This relies on private macOS Bluetooth interfaces and was tried on macOS 27 with iOS 27. If a macOS update changes them, the link does not open and the tools answer `BLUETOOTH_NOT_CONNECTED`.
+
+With Bluetooth input the guard rails read a fresh screenshot as text right before each tap (never the accessibility tree, which moves focus), since the foreground app's bundle id is not known. A tap is refused on account, sign-in and passcode screens, and when it would land on the name of a blocked app (an icon, a search result, an app switcher card): installed apps whose bundle id is blocked, plus names with words like bank, pay, wallet or authenticator. This is weaker than the bundle check `open_app` does; use it on a phone where you would accept that.
+
 ## Use it from Claude Code
 
 ```sh

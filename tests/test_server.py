@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from pymobiledevice3.bonjour import Address, ServiceInstance
 
+from macthumb import hid
 from macthumb import link as link_module
 from macthumb import server as server_module
 from macthumb.link import PhoneLink, Route
@@ -164,3 +166,113 @@ async def test_phone_link_keeps_its_phone_prefers_usb_and_rides_out_one_missed_w
 
     usb_route, wifi_route = Route("usb", "00008110000A"), Route("wifi", "00008110-000A", "10.0.0.7", 49152)
     assert seen == [usb_route, usb_route, wifi_route, wifi_route, wifi_route, None]
+
+
+def test_tap_point_maps_to_absolute_pointer():
+    corner, middle, far = (hid.tap(x, y, (390, 844))[1][0] for x, y in [(0, 0), (195, 422), (390, 844)])
+
+    assert corner == bytes([0xA1, 0x02, 1, 0x00, 0x00, 0x00, 0x00, 0])
+    assert middle == bytes([0xA1, 0x02, 1, 0x00, 0x40, 0x00, 0x40, 0])
+    assert far == bytes([0xA1, 0x02, 1, 0xFF, 0x7F, 0xFF, 0x7F, 0])
+
+
+def test_typing_switches_keyboard_between_korean_and_english():
+    steps, korean = hid.type_text("안녕 hi", korean=False)
+
+    pressed = [(report[4], report[2]) for report, _ in steps if report[1] == 0x01 and report[4]]
+    ctrl_space, space = (0x2C, 0x01), (0x2C, 0)
+    dkssud = [(0x07, 0), (0x0E, 0), (0x16, 0), (0x16, 0), (0x18, 0), (0x07, 0)]
+    assert pressed == [ctrl_space, *dkssud, space, ctrl_space, (0x0B, 0), (0x0C, 0)]
+    assert korean is False
+
+
+class AckingWindow:
+    def __init__(self, mirror, texts=({"text": "메모", "x": 20, "y": 20},), acks=True):
+        self.mirror = mirror
+        self.texts = list(texts)
+        self.acks = acks
+        self.sent = []
+        self.got_hid = asyncio.Event()
+
+    def is_closing(self):
+        return False
+
+    def write(self, data):
+        message = json.loads(data)
+        self.sent.append(message["type"])
+        reply = None
+        if message["type"] == "hid":
+            self.got_hid.set()
+            if self.acks:
+                reply = {"type": "hid-done", "id": message["id"], "error": None}
+        elif message["type"] == "read":
+            reply = {"type": "texts", "id": message["id"], "items": self.texts}
+        if reply is not None:
+            asyncio.get_running_loop().call_soon(self.mirror.handle, reply)
+
+
+@pytest.mark.anyio
+async def test_bluetooth_taps_only_while_the_link_is_ready():
+    backend = MockPhoneBackend()
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror)
+    server = build_server(make_service(backend), mirror)
+
+    with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
+        await server.call_tool("tap", {"x": 100, "y": 200})
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    await server.call_tool("tap", {"x": 100, "y": 200})
+    mirror.handle({"type": "bluetooth", "state": "waiting"})
+    with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
+        await server.call_tool("tap", {"x": 100, "y": 200})
+
+    assert backend.actions == []
+    assert [kind for kind in window.sent if kind in ("connect", "hid")] == ["connect", "hid", "connect"]
+
+
+@pytest.mark.anyio
+async def test_caps_lock_in_the_window_switches_language_only_once_sent():
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    mirror.korean = False
+    window = mirror._writer = AckingWindow(mirror)
+
+    mirror.handle({"type": "key", "code": 57})
+    await asyncio.gather(*list(mirror._tasks))
+    assert mirror.korean is False
+
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    mirror.handle({"type": "key", "code": 57})
+    await asyncio.gather(*list(mirror._tasks))
+
+    assert mirror.korean is True
+    assert [kind for kind in window.sent if kind in ("connect", "hid")] == ["connect", "hid"]
+
+
+@pytest.mark.anyio
+async def test_cancelled_bluetooth_input_lets_go_of_keys():
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror, acks=False)
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+
+    press = asyncio.ensure_future(mirror.press(hid.tap(10, 10, (390, 844))))
+    await asyncio.wait_for(window.got_hid.wait(), 5)
+    press.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await press
+
+    assert window.sent[-1] == "cancel"
+
+
+@pytest.mark.anyio
+async def test_bluetooth_tap_refused_on_a_banking_app():
+    texts = [{"text": "메모", "x": 60, "y": 120}, {"text": "KB스타뱅킹", "x": 160, "y": 120}]
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror, texts)
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    server = build_server(make_service(MockPhoneBackend()), mirror)
+
+    with pytest.raises(ToolError, match="BLOCKED_SENSITIVE_APP"):
+        await server.call_tool("tap", {"x": 165, "y": 130})
+    await server.call_tool("tap", {"x": 60, "y": 120})
+
+    assert window.sent.count("hid") == 1

@@ -12,6 +12,8 @@
 	<string>APPL</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>With macthumb mcp --input bt, macthumb acts as your iPhone's Bluetooth keyboard and pointer to tap and type on it.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>
