@@ -218,6 +218,7 @@ async def test_bluetooth_taps_only_while_the_link_is_ready():
     mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
     window = mirror._writer = AckingWindow(mirror)
     server = build_server(make_service(backend), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
 
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
         await server.call_tool("tap", {"x": 100, "y": 200})
@@ -227,7 +228,7 @@ async def test_bluetooth_taps_only_while_the_link_is_ready():
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
         await server.call_tool("tap", {"x": 100, "y": 200})
 
-    assert backend.actions == []
+    assert [a["action"] for a in backend.actions] == ["launch_app"]
     assert [kind for kind in window.sent if kind in ("connect", "hid")] == ["connect", "hid", "connect"]
 
 
@@ -265,16 +266,18 @@ async def test_cancelled_bluetooth_input_lets_go_of_keys():
 
 
 @pytest.mark.anyio
-async def test_bluetooth_tap_refused_on_a_banking_app():
-    texts = [{"text": "메모", "x": 60, "y": 120}, {"text": "KB스타뱅킹", "x": 160, "y": 120}]
+async def test_bluetooth_tap_refused_anywhere_while_a_banking_app_is_named_on_screen():
+    banner = [{"text": "메모", "x": 60, "y": 400}, {"text": "KB스타뱅킹: 입금 알림", "x": 195, "y": 60}]
     mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
-    window = mirror._writer = AckingWindow(mirror, texts)
+    window = mirror._writer = AckingWindow(mirror, banner)
     mirror.handle({"type": "bluetooth", "state": "ready"})
     server = build_server(make_service(MockPhoneBackend()), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
 
     with pytest.raises(ToolError, match="BLOCKED_SENSITIVE_APP"):
-        await server.call_tool("tap", {"x": 165, "y": 130})
-    await server.call_tool("tap", {"x": 60, "y": 120})
+        await server.call_tool("tap", {"x": 60, "y": 400})
+    window.texts = banner[:1]
+    await server.call_tool("tap", {"x": 60, "y": 400})
 
     assert window.sent.count("hid") == 1
 
@@ -298,6 +301,7 @@ async def test_typing_needs_the_keyboard_language_until_it_is_known():
     window = mirror._writer = AckingWindow(mirror)
     mirror.handle({"type": "bluetooth", "state": "ready"})
     server = build_server(make_service(MockPhoneBackend()), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
 
     with pytest.raises(ToolError, match="KEYBOARD_LANGUAGE_UNKNOWN"):
         await server.call_tool("type_text", {"text": "hi"})
@@ -310,21 +314,39 @@ async def test_typing_needs_the_keyboard_language_until_it_is_known():
     assert mirror.korean is None
 
 
-class InstalledAppsBackend(MockPhoneBackend):
+@pytest.mark.anyio
+async def test_agent_input_locked_after_home_until_open_app():
+    mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
+    window = mirror._writer = AckingWindow(mirror)
+    mirror.handle({"type": "bluetooth", "state": "ready"})
+    server = build_server(make_service(MockPhoneBackend()), mirror)
+
+    with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
+        await server.call_tool("tap", {"x": 60, "y": 400})
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
+    await server.call_tool("tap", {"x": 60, "y": 400})
+    await server.call_tool("home", {})
+    with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
+        await server.call_tool("type_text", {"text": "hi", "keyboard": "en"})
+
+    assert window.sent.count("hid") == 2
+
+
+class NoAppsBackend(MockPhoneBackend):
     async def list_apps(self, **_):
-        return [{"bundle_id": f"com.example.app{i}", "name": f"앱{i}"} for i in range(4)]
+        return []
 
 
 @pytest.mark.anyio
-async def test_agent_tap_refused_on_the_home_screen():
-    home = [{"text": f"앱{i}", "x": 50 + 80 * i, "y": 100} for i in range(4)]
+async def test_bluetooth_tap_refused_when_the_phone_lists_no_apps():
     mirror = Mirror(bluetooth="cc:be:61:01:05:d7")
-    window = mirror._writer = AckingWindow(mirror, home)
+    window = mirror._writer = AckingWindow(mirror)
     mirror.handle({"type": "bluetooth", "state": "ready"})
-    server = build_server(make_service(InstalledAppsBackend()), mirror)
+    server = build_server(make_service(NoAppsBackend()), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
 
-    with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
-        await server.call_tool("tap", {"x": 50, "y": 100})
+    with pytest.raises(ToolError, match="SCREEN_UNREADABLE"):
+        await server.call_tool("tap", {"x": 60, "y": 400})
 
     assert "hid" not in window.sent
 
@@ -335,8 +357,9 @@ async def test_agent_return_refused_on_a_search_screen():
     window = mirror._writer = AckingWindow(mirror, [{"text": "Siri 제안", "x": 100, "y": 200}])
     mirror.handle({"type": "bluetooth", "state": "ready"})
     server = build_server(make_service(MockPhoneBackend()), mirror)
+    await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
 
-    with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
+    with pytest.raises(ToolError, match="search screen"):
         await server.call_tool("type_text", {"text": "notes\n", "keyboard": "en"})
 
     assert "hid" not in window.sent

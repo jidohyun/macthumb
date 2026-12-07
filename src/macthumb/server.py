@@ -20,7 +20,7 @@ from PIL import Image as PILImage
 from macthumb import hid
 from macthumb.link import Link, Route
 from macthumb.mirror import Mirror
-from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_at, blocked_app_text, navigation_screen, sensitive_label
+from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_text, navigation_screen, sensitive_label
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +162,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         authenticator and password apps are refused."""
         async with mirror.step("open_app", control=True, bundle_id=bundle_id):
             await call(service.act("launch_app", bundle_id=bundle_id))
+            mirror.navigation_locked = False
         return {"opened": bundle_id}
 
     @server.tool()
@@ -171,6 +172,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             if mirror.bluetooth is None:
                 await call(service.act("home"))
             else:
+                mirror.navigation_locked = True
                 await mirror.press(hid.HOME)
         return {"pressed": "home"}
 
@@ -194,6 +196,8 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
             ) from exc
         prefixes = tuple(prefix.lower() for prefix in service.policy.blocked_bundle_prefixes)
         apps = listed.get("apps", [])
+        if not apps:
+            raise ToolError("SCREEN_UNREADABLE: the phone reported no installed apps, so macthumb will not act. Try again.")
         names = [str(app.get("name", "")) for app in apps if str(app.get("bundle_id", "")).lower().startswith(prefixes)]
         installed = {str(app.get("name", "")).strip().lower() for app in apps if app.get("name")}
         blocked = (names, installed)
@@ -204,7 +208,15 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
         return await mirror.read_text(jpeg)
 
-    async def guard_screen(point: tuple[float, float] | None = None) -> None:
+    def navigation_refusal(why: str) -> str:
+        return (
+            f"BLOCKED_NAVIGATION: {why}. With --input bt the agent moves between apps only with open_app, "
+            "which checks the app before opening it: call open_app with the bundle id of the app to use."
+        )
+
+    async def guard_screen() -> None:
+        if mirror.bluetooth is not None and mirror.navigation_locked:
+            raise ToolError(navigation_refusal("macthumb does not know which app is in front"))
         texts: list[dict[str, Any]] = []
         if mirror.bluetooth is None:
             tree = await call(service.ax_elements(max_elements=GUARD_MAX_ELEMENTS))
@@ -225,19 +237,11 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         names, installed = await blocked_apps()
         screen = navigation_screen(texts, installed)
         if screen is not None:
-            raise ToolError(
-                f"BLOCKED_NAVIGATION: this is the {screen}. With --input bt the agent moves between apps only "
-                "with open_app, which checks the app before opening it: call open_app with its bundle id."
-            )
-        if point is None:
-            found = blocked_app_text(texts, names)
-            where = f"{found!r} is on screen"
-        else:
-            found = blocked_app_at(texts, point[0], point[1], names)
-            where = f"the tap would land on {found!r}"
+            raise ToolError(navigation_refusal(f"this is the {screen}"))
+        found = blocked_app_text(texts, names)
         if found is not None:
             raise ToolError(
-                f"BLOCKED_SENSITIVE_APP: {where}. "
+                f"BLOCKED_SENSITIVE_APP: {found!r} is on screen. "
                 "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
             )
 
@@ -245,7 +249,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
     async def tap(x: float, y: float) -> dict[str, Any]:
         """Tap at (x, y) in screen points, measured on the latest screenshot image."""
         async with mirror.step("tap", control=True, x=x, y=y):
-            await guard_screen((x, y))
+            await guard_screen()
             if mirror.bluetooth is None:
                 await call(service.act("tap", x=x, y=y, coord_space="point"))
             else:
@@ -282,6 +286,8 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 steps, korean = hid.type_text(text, current)
             except ValueError as exc:
                 raise ToolError(f"UNSUPPORTED_TEXT: {exc}. Nothing was typed.") from exc
+            if "://" in text:
+                raise ToolError(navigation_refusal("a link typed here could open another app"))
             await guard_screen()
             names, _ = await blocked_apps()
             # Typed into a search field and sent with Return, a blocked app's name would open it.

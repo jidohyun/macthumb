@@ -84,6 +84,9 @@ class Mirror:
         self._target = bluetooth
         self._app_pid: int | None = None
         self._stale_until = 0.0
+        # With Bluetooth input the agent acts only inside an app it opened with open_app: the lock is
+        # on at the start, after home, and after the person taps in the window.
+        self.navigation_locked = bluetooth is not None
         self._replies: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._last_id = 0
         self._switching = False
@@ -183,6 +186,8 @@ class Mirror:
                         raise
                     if switches_language and self.korean is not None:
                         self.korean = not self.korean
+                    if message["type"] == "tap":
+                        self.navigation_locked = True
         except Exception:
             log.warning("could not send the person's %s to the phone", message.get("type"), exc_info=True)
 
