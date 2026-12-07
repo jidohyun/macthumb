@@ -20,7 +20,7 @@ import sys
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -32,18 +32,28 @@ EXECUTABLE = "MacthumbMirror"
 FRAME_INTERVAL = 0.7
 FAILED_FRAME_INTERVAL = 3.0
 
+DISCONNECTED = (
+    "DEVICE_DISCONNECTED: the iPhone is not reachable: it is not plugged in by USB and was not found on Wi-Fi. "
+    "Ask the person to plug it in (or put it on this Mac's Wi-Fi if they ran `macthumb pair`). "
+    "macthumb reconnects by itself, so try again once they have."
+)
+
 Capture = Callable[[], Awaitable[tuple[bytes, tuple[int, int]]]]
 AppSource = Callable[[], Awaitable[Path]]
+T = TypeVar("T")
 
 
 class Mirror:
-    """Feeds the window and holds the person's pause switch.
+    """Feeds the window, holds the person's pause switch and gates every phone call on the link.
 
-    Without an app source there is no window, and only the pause switch is used.
+    `link` is how the phone is reached right now ("usb", "wifi") or None when it is not.
+    Without an app source there is no window, and only the switch and the gate are used.
     """
 
     def __init__(self, app: AppSource | None = None) -> None:
         self.paused = False
+        self.link: str | None = "usb"
+        self._relinked = asyncio.Event()
         self._app = app
         self._lock = asyncio.Lock()
         self._writer: asyncio.StreamWriter | None = None
@@ -61,6 +71,8 @@ class Mirror:
     @contextlib.asynccontextmanager
     async def step(self, action: str, *, control: bool, **detail: Any) -> AsyncIterator[None]:
         async with self._lock:
+            if self.link is None:
+                raise ToolError(DISCONNECTED)
             if control and self.paused:
                 self._send({"type": "refused", "action": action})
                 raise ToolError(
@@ -72,6 +84,31 @@ class Mirror:
                 yield
             finally:
                 self._send({"type": "done"})
+
+    async def guard(self, call: Awaitable[T]) -> T:
+        """Awaits one phone call, giving up on it the moment the link to the phone changes."""
+        relinked = self._relinked
+        job = asyncio.ensure_future(call)
+        watch = asyncio.ensure_future(relinked.wait())
+        try:
+            await asyncio.wait({job, watch}, return_when=asyncio.FIRST_COMPLETED)
+            finished = job.done()
+        finally:
+            watch.cancel()
+            if not job.done():
+                job.cancel()
+        if not finished:
+            raise ToolError(DISCONNECTED)
+        return job.result()
+
+    async def relink(self, link: str | None, reconnect: Callable[[], Awaitable[None]]) -> None:
+        """Switches to a new way of reaching the phone, or to none, cutting off calls on the old one."""
+        self._relinked.set()
+        self._relinked = asyncio.Event()
+        async with self._lock:
+            await reconnect()
+            self.link = link
+        self._send({"type": "phone", "link": link})
 
     async def start(self, capture: Capture) -> None:
         if self._app is not None:
@@ -125,6 +162,7 @@ class Mirror:
             writer.close()
             return
         self._writer = writer
+        self._send({"type": "phone", "link": self.link})
         self._spawn(self._stream_frames(capture, writer))
         try:
             async for line in reader:
@@ -138,16 +176,19 @@ class Mirror:
     async def _stream_frames(self, capture: Capture, writer: asyncio.StreamWriter) -> None:
         failing = False
         while not writer.is_closing():
+            if self.link is None:
+                await asyncio.sleep(FRAME_INTERVAL)
+                continue
             try:
                 async with self._lock:
-                    jpeg, (width, height) = await capture()
+                    jpeg, (width, height) = await self.guard(capture())
                 self._send({"type": "frame", "jpeg": base64.b64encode(jpeg).decode(), "width": width, "height": height})
                 await writer.drain()
                 failing = False
             except ConnectionError:
                 return
             except Exception:
-                if not failing:
+                if not failing and self.link is not None:
                     log.warning("mirror window could not get a screen frame; retrying", exc_info=True)
                 failing = True
             await asyncio.sleep(FAILED_FRAME_INTERVAL if failing else FRAME_INTERVAL)

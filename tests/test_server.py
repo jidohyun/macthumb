@@ -1,8 +1,11 @@
+import asyncio
+
 import pytest
 from agent_iphone.backend import MockPhoneBackend
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 
+from macthumb.link import Route
 from macthumb.mirror import Mirror
 from macthumb.server import build_server, make_service
 
@@ -67,3 +70,39 @@ async def test_server_works_when_window_cannot_start():
 
     assert not result.is_error
     assert [a["action"] for a in backend.actions] == ["tap"]
+
+
+class StuckBackend(MockPhoneBackend):
+    def __init__(self):
+        super().__init__()
+        self.capturing = asyncio.Event()
+
+    async def capture_screen(self, **_):
+        self.capturing.set()
+        await asyncio.Event().wait()
+
+
+class FakeLink:
+    def __init__(self):
+        self.route = Route("usb", "phone")
+        self.used = asyncio.Event()
+
+    async def find(self):
+        return self.route
+
+    def use(self, route):
+        self.used.set()
+
+
+@pytest.mark.anyio
+async def test_unplugging_the_phone_ends_a_stuck_call_at_once():
+    backend, link = StuckBackend(), FakeLink()
+    async with Client(build_server(make_service(backend), Mirror(), link)) as client:
+        await asyncio.wait_for(link.used.wait(), 5)
+        call = asyncio.ensure_future(client.call_tool("screenshot", {}))
+        await asyncio.wait_for(backend.capturing.wait(), 5)
+        link.route = None
+        result = await asyncio.wait_for(call, 5)
+
+    assert result.is_error
+    assert "DEVICE_DISCONNECTED" in result.content[0].text

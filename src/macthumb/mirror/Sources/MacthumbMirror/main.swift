@@ -4,6 +4,7 @@ import AppKit
 // Unix socket passed as --socket.
 //   server -> app: frame {jpeg (base64), width, height in screen points}
 //                  action {action, x?, y?, text?, bundle_id?}, done, refused {action}
+//                  phone {link: "usb" | "wifi" | null when the phone cannot be reached}
 //   app -> server: pause, resume
 // When the socket closes the session is over and the app quits.
 
@@ -128,6 +129,8 @@ final class PhoneView: NSView {
     var screenSize = CGSize(width: 390, height: 844)
     // Shown while paused, under any passing toast.
     var pausedNote: String? { didSet { needsDisplay = true } }
+    // Covers the dimmed screen while the phone is unplugged or coming back.
+    var cover: (title: String, detail: String)? { didSet { needsDisplay = true } }
     private var taps: [(point: CGPoint, released: Date?)] = []
     private var bubble: (text: String, released: Date?)?
     private var toast: (text: String, color: NSColor, released: Date?)?
@@ -211,12 +214,14 @@ final class PhoneView: NSView {
         } else {
             NSColor(white: 0.1, alpha: 1).setFill()
             screen.fill()
-            let note = NSAttributedString(
-                string: localized("폰 화면을 기다리는 중", "Waiting for the phone screen"),
-                attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(white: 0.6, alpha: 1)]
-            )
-            let size = note.size()
-            note.draw(at: CGPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2))
+            if cover == nil {
+                let note = NSAttributedString(
+                    string: localized("폰 화면을 기다리는 중", "Waiting for the phone screen"),
+                    attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(white: 0.6, alpha: 1)]
+                )
+                let size = note.size()
+                note.draw(at: CGPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2))
+            }
         }
 
         let accent = Mode.working.color
@@ -259,7 +264,28 @@ final class PhoneView: NSView {
         } else if let pausedNote {
             drawToast(pausedNote, color: Mode.paused.color, alpha: 1, in: screen, scale: scale)
         }
+        if let cover {
+            drawCover(cover, in: screen)
+        }
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func drawCover(_ cover: (title: String, detail: String), in screen: CGRect) {
+        NSColor(white: 0.05, alpha: 0.6).setFill()
+        screen.fill()
+        let centered = NSMutableParagraphStyle()
+        centered.alignment = .center
+        let text = NSMutableAttributedString(string: cover.title + "\n", attributes: [
+            .font: NSFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: NSColor.white,
+        ])
+        text.append(NSAttributedString(string: cover.detail, attributes: [
+            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(white: 1, alpha: 0.75),
+        ]))
+        centered.paragraphSpacing = 6
+        text.addAttribute(.paragraphStyle, value: centered, range: NSRange(location: 0, length: text.length))
+        let width = screen.width - 32
+        let box = text.boundingRect(with: CGSize(width: width, height: screen.height), options: [.usesLineFragmentOrigin])
+        text.draw(with: CGRect(x: screen.midX - width / 2, y: screen.midY - box.height / 2, width: width, height: box.height), options: [.usesLineFragmentOrigin])
     }
 
     // A translucent capsule under the status bar, like a system banner.
@@ -437,6 +463,8 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var frameBeforeZoom: NSRect?
     private var sessionOver = false
+    // How the server reaches the phone: "usb", "wifi", or nil while it cannot.
+    private var phoneLink: String? = "usb"
     private var mode = Mode.idle { didSet { render() } }
 
     init(link: Link) {
@@ -596,7 +624,26 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             phone.screenImage = image
+            if phoneLink != nil, phone.cover != nil {
+                phone.cover = nil
+                render()
+            }
             shell.bar.shotButton.isEnabled = true
+        case "phone":
+            let next = message["link"] as? String
+            if next == nil {
+                phone.release()
+                phone.cover = phone.screenImage == nil
+                    ? (localized("아이폰을 연결해 주세요", "Connect your iPhone"), localized("USB로 Mac에 꽂아 주세요", "Plug it into this Mac with USB"))
+                    : (localized("아이폰 연결이 끊겼어요", "iPhone disconnected"), localized("USB를 다시 꽂아 주세요", "Plug it back in with USB"))
+            } else if phoneLink == nil {
+                phone.cover = (
+                    phone.screenImage == nil ? localized("연결하는 중", "Connecting") : localized("다시 연결하는 중", "Reconnecting"),
+                    localized("잠시만 기다려 주세요", "Just a moment")
+                )
+            }
+            phoneLink = next
+            if next == nil, mode == .working { mode = .idle } else { render() }
         case "action":
             if message["action"] as? String == "tap", let x = message["x"] as? Double, let y = message["y"] as? Double {
                 phone.showTap(x: x, y: y)
@@ -619,13 +666,24 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func render() {
-        let word: String
+        var word: String
+        var color = mode.color
         switch mode {
         case .idle: word = localized("대기 중", "Waiting")
         case .working: word = localized("작업 중", "Working")
         case .paused: word = localized("멈춤", "Paused")
         }
-        let subtitle = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: mode.color])
+        if phoneLink == nil {
+            word = localized("연결 끊김", "Disconnected")
+            color = Mode.idle.color
+        } else if phone.cover != nil {
+            word = localized("연결하는 중", "Connecting")
+            color = Mode.idle.color
+        }
+        if let phoneLink {
+            word += phoneLink == "wifi" ? " · Wi-Fi" : " · USB"
+        }
+        let subtitle = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color])
         subtitle.append(NSAttributedString(string: word, attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
         subtitle.addAttribute(.font, value: NSFont.systemFont(ofSize: 11), range: NSRange(location: 0, length: subtitle.length))
         shell.bar.subtitle = subtitle
@@ -634,7 +692,7 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shell.bar.pauseButton.paused = mode == .paused
         shell.bar.needsLayout = true
         shell.bar.needsDisplay = true
-        NSApp.applicationIconImage = dockIcon(mode.color)
+        NSApp.applicationIconImage = dockIcon(color)
     }
 }
 
