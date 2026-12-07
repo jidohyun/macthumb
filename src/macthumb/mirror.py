@@ -37,6 +37,7 @@ DISCONNECTED = (
     "Ask the person to plug it in (or put it on this Mac's Wi-Fi if they ran `macthumb pair`). "
     "macthumb reconnects by itself, so try again once they have."
 )
+SWITCHING = "PHONE_RECONNECTING: macthumb is switching between USB and Wi-Fi to reach the iPhone. Try again now."
 
 Capture = Callable[[], Awaitable[tuple[bytes, tuple[int, int]]]]
 AppSource = Callable[[], Awaitable[Path]]
@@ -53,6 +54,8 @@ class Mirror:
     def __init__(self, app: AppSource | None = None) -> None:
         self.paused = False
         self.link: str | None = "usb"
+        self._switching = False
+        self._switching_to: str | None = None
         self._relinked = asyncio.Event()
         self._app = app
         self._lock = asyncio.Lock()
@@ -71,8 +74,7 @@ class Mirror:
     @contextlib.asynccontextmanager
     async def step(self, action: str, *, control: bool, **detail: Any) -> AsyncIterator[None]:
         async with self._lock:
-            if self.link is None:
-                raise ToolError(DISCONNECTED)
+            self._refuse_if_unreachable()
             if control and self.paused:
                 self._send({"type": "refused", "action": action})
                 raise ToolError(
@@ -85,8 +87,20 @@ class Mirror:
             finally:
                 self._send({"type": "done"})
 
+    def _refuse_if_unreachable(self) -> None:
+        if self._switching:
+            raise ToolError(SWITCHING if self._switching_to else DISCONNECTED)
+        if self.link is None:
+            raise ToolError(DISCONNECTED)
+
     async def guard(self, call: Awaitable[T]) -> T:
         """Awaits one phone call, giving up on it the moment the link to the phone changes."""
+        try:
+            self._refuse_if_unreachable()
+        except ToolError:
+            if asyncio.iscoroutine(call):
+                call.close()
+            raise
         relinked = self._relinked
         job = asyncio.ensure_future(call)
         watch = asyncio.ensure_future(relinked.wait())
@@ -98,16 +112,25 @@ class Mirror:
             if not job.done():
                 job.cancel()
         if not finished:
-            raise ToolError(DISCONNECTED)
+            raise ToolError(SWITCHING if self._switching_to else DISCONNECTED)
         return job.result()
 
     async def relink(self, link: str | None, reconnect: Callable[[], Awaitable[None]]) -> None:
-        """Switches to a new way of reaching the phone, or to none, cutting off calls on the old one."""
+        """Switches to a new way of reaching the phone, or to none, cutting off calls on the old one.
+
+        Calls are refused from this moment on, before the lock is ours, so a call queued on the
+        lock cannot slip through on the old connection.
+        """
+        self._switching = True
+        self._switching_to = link
         self._relinked.set()
         self._relinked = asyncio.Event()
-        async with self._lock:
-            await reconnect()
-            self.link = link
+        try:
+            async with self._lock:
+                await reconnect()
+                self.link = link
+        finally:
+            self._switching = False
         self._send({"type": "phone", "link": link})
 
     async def start(self, capture: Capture) -> None:
@@ -176,7 +199,7 @@ class Mirror:
     async def _stream_frames(self, capture: Capture, writer: asyncio.StreamWriter) -> None:
         failing = False
         while not writer.is_closing():
-            if self.link is None:
+            if self.link is None or self._switching:
                 await asyncio.sleep(FRAME_INTERVAL)
                 continue
             try:

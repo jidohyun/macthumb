@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import tempfile
@@ -82,35 +83,49 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         if link is not None and route is not None:
             link.use(route)
 
-    async def follow_phone(link: Link) -> None:
-        current: Route | None | bool = False
+    failing = False
+
+    async def look(link: Link) -> Route | None:
+        nonlocal failing
+        try:
+            route = await link.find()
+        except Exception:
+            if not failing:
+                log.warning("could not look for the phone; retrying", exc_info=True)
+            failing = True
+            return None
         failing = False
+        return route
+
+    async def switch(route: Route | None) -> None:
+        await mirror.relink(route.transport if route else None, lambda: reconnect(route))
+
+    async def follow_phone(link: Link, current: Route | None) -> None:
         while True:
-            try:
-                route = await link.find()
-                failing = False
-            except Exception:
-                if not failing:
-                    log.warning("could not look for the phone; retrying", exc_info=True)
-                failing = True
-                route = None
-            if route != current:
-                await mirror.relink(route.transport if route else None, lambda: reconnect(route))
-                current = route
             await asyncio.sleep(PHONE_POLL)
+            route = await look(link)
+            if route != current:
+                await switch(route)
+                current = route
 
     async def call(step: Awaitable[T]) -> T:
         return await mirror.guard(_call(step))
 
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[None]:
-        following = asyncio.ensure_future(follow_phone(link)) if link is not None else None
+        following = None
+        if link is not None:
+            route = await look(link)
+            await switch(route)
+            following = asyncio.ensure_future(follow_phone(link, route))
         await mirror.start(lambda: capture_jpeg(service, MIRROR_FRAME_SCALE))
         try:
             yield
         finally:
             if following is not None:
                 following.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await following
             await mirror.close()
             await service.close()
 

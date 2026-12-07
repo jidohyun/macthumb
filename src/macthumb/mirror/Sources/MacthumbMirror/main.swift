@@ -635,7 +635,9 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 phone.release()
                 phone.cover = phone.screenImage == nil
                     ? (localized("아이폰을 연결해 주세요", "Connect your iPhone"), localized("USB로 Mac에 꽂아 주세요", "Plug it into this Mac with USB"))
-                    : (localized("아이폰 연결이 끊겼어요", "iPhone disconnected"), localized("USB를 다시 꽂아 주세요", "Plug it back in with USB"))
+                    : (localized("아이폰 연결이 끊겼어요", "iPhone disconnected"), phoneLink == "wifi"
+                        ? localized("같은 Wi-Fi에 다시 연결하거나 USB로 꽂아 주세요", "Bring it back to this Wi-Fi or plug it in with USB")
+                        : localized("USB를 다시 꽂아 주세요", "Plug it back in with USB"))
             } else if phoneLink == nil {
                 phone.cover = (
                     phone.screenImage == nil ? localized("연결하는 중", "Connecting") : localized("다시 연결하는 중", "Reconnecting"),

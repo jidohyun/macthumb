@@ -1,11 +1,14 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
-from agent_iphone.backend import MockPhoneBackend
+from agent_iphone.backend import CoreDeviceBackend, MockPhoneBackend
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
+from pymobiledevice3.bonjour import Address, ServiceInstance
 
-from macthumb.link import Route
+from macthumb import link as link_module
+from macthumb.link import PhoneLink, Route
 from macthumb.mirror import Mirror
 from macthumb.server import build_server, make_service
 
@@ -75,34 +78,80 @@ async def test_server_works_when_window_cannot_start():
 class StuckBackend(MockPhoneBackend):
     def __init__(self):
         super().__init__()
+        self.captures = 0
         self.capturing = asyncio.Event()
 
     async def capture_screen(self, **_):
+        self.captures += 1
         self.capturing.set()
         await asyncio.Event().wait()
+
+
+class SecondCallMirror(Mirror):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+        self.second_waiting = asyncio.Event()
+
+    def step(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls == 2:
+            self.second_waiting.set()
+        return super().step(*args, **kwargs)
 
 
 class FakeLink:
     def __init__(self):
         self.route = Route("usb", "phone")
-        self.used = asyncio.Event()
 
     async def find(self):
         return self.route
 
     def use(self, route):
-        self.used.set()
+        pass
 
 
 @pytest.mark.anyio
-async def test_unplugging_the_phone_ends_a_stuck_call_at_once():
-    backend, link = StuckBackend(), FakeLink()
-    async with Client(build_server(make_service(backend), Mirror(), link)) as client:
-        await asyncio.wait_for(link.used.wait(), 5)
-        call = asyncio.ensure_future(client.call_tool("screenshot", {}))
+async def test_unplugging_the_phone_ends_running_and_queued_calls_at_once():
+    backend, mirror, link = StuckBackend(), SecondCallMirror(), FakeLink()
+    async with Client(build_server(make_service(backend), mirror, link)) as client:
+        running = asyncio.ensure_future(client.call_tool("screenshot", {}))
         await asyncio.wait_for(backend.capturing.wait(), 5)
+        queued = asyncio.ensure_future(client.call_tool("screenshot", {}))
+        await asyncio.wait_for(mirror.second_waiting.wait(), 5)
         link.route = None
-        result = await asyncio.wait_for(call, 5)
+        results = await asyncio.wait_for(asyncio.gather(running, queued), 5)
 
-    assert result.is_error
-    assert "DEVICE_DISCONNECTED" in result.content[0].text
+    assert all("DEVICE_DISCONNECTED" in r.content[0].text for r in results)
+    assert backend.captures == 1
+
+
+@pytest.mark.anyio
+async def test_phone_link_prefers_usb_and_rides_out_one_missed_wifi_browse(monkeypatch):
+    usb = [SimpleNamespace(serial="phone", is_usb=True, matches_udid=lambda udid: udid == "phone")]
+    advertised = [ServiceInstance("p", None, 49152, [Address("fe80::1", "en0"), Address("10.0.0.7", "en0")],
+                                  {"identifier": "x", "authTag": "y"})]
+    shown = {"usb": usb, "wifi": advertised}
+
+    async def list_devices():
+        return shown["usb"]
+
+    async def browse(timeout):
+        for answer in shown["wifi"]:
+            yield answer
+
+    monkeypatch.setattr(link_module.usbmux, "list_devices", list_devices)
+    monkeypatch.setattr(link_module, "iter_browse_remotepairing", browse)
+    monkeypatch.setattr(link_module, "iter_remote_pair_records_by_identifier",
+                        lambda: [("phone", None, {link_module.PEER_ALT_IRK_KEY: b"k" * 16})])
+    monkeypatch.setattr(link_module, "validate_auth_tag", lambda irk, identifier, tag: True)
+    link = PhoneLink(CoreDeviceBackend())
+
+    seen = [await link.find()]
+    shown["usb"] = []
+    seen.append(await link.find())
+    shown["wifi"] = []
+    seen += [await link.find(), await link.find()]
+
+    assert seen == [Route("usb", "phone"), Route("wifi", "phone", "10.0.0.7", 49152),
+                    Route("wifi", "phone", "10.0.0.7", 49152), None]
