@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from PIL import Image as PILImage
+from PIL import ImageDraw
 from agent_iphone.backend import CoreDeviceBackend, MockPhoneBackend
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
@@ -15,6 +16,7 @@ from macthumb import link as link_module
 from macthumb import server as server_module
 from macthumb.link import PhoneLink, Route
 from macthumb.mirror import Mirror
+from macthumb.safety import navigation_screen
 from macthumb.server import build_server, make_service
 
 
@@ -229,18 +231,18 @@ async def test_bluetooth_taps_only_while_the_link_is_ready():
     await server.call_tool("screenshot", {})
 
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
-        await server.call_tool("tap", {"x": 100, "y": 200})
+        await server.call_tool("tap", {"x": 100, "y": 700})
     mirror.handle({"type": "bluetooth", "state": "ready"})
     await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
     await server.call_tool("screenshot", {})
-    await server.call_tool("tap", {"x": 100, "y": 200})
+    await server.call_tool("tap", {"x": 100, "y": 700})
     mirror.handle({"type": "bluetooth", "state": "waiting"})
     with pytest.raises(ToolError, match="BLOCKED_NAVIGATION"):
-        await server.call_tool("tap", {"x": 100, "y": 200})
+        await server.call_tool("tap", {"x": 100, "y": 700})
     await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
     await server.call_tool("screenshot", {})
     with pytest.raises(ToolError, match="BLUETOOTH_NOT_CONNECTED"):
-        await server.call_tool("tap", {"x": 100, "y": 200})
+        await server.call_tool("tap", {"x": 100, "y": 700})
 
     assert [a["action"] for a in backend.actions] == ["launch_app"] * 3
     assert [kind for kind in window.sent if kind in ("connect", "hid")] == ["connect", "hid", "connect"]
@@ -479,15 +481,18 @@ async def test_agent_return_refused_on_a_search_screen():
     assert "hid" not in window.sent
 
 
-def jpeg_of(shade):
+def jpeg_with_block(at=None):
+    image = PILImage.new("L", (390, 844), 30)
+    if at is not None:
+        ImageDraw.Draw(image).rectangle([at[0] - 20, at[1] - 20, at[0] + 20, at[1] + 20], fill=230)
     out = io.BytesIO()
-    PILImage.new("L", (390, 844), shade).save(out, format="JPEG")
+    image.save(out, format="JPEG")
     return out.getvalue()
 
 
 @pytest.mark.anyio
-async def test_bluetooth_tap_refused_when_the_screen_changed_since_the_screenshot(monkeypatch):
-    frames = [jpeg_of(255)]
+async def test_bluetooth_tap_refused_when_its_spot_changed_since_the_screenshot(monkeypatch):
+    frames = [jpeg_with_block()]
 
     async def capture(service, scale=1):
         return frames[-1], (390, 844)
@@ -499,9 +504,21 @@ async def test_bluetooth_tap_refused_when_the_screen_changed_since_the_screensho
     server = build_server(make_service(MockPhoneBackend()), mirror)
     await server.call_tool("open_app", {"bundle_id": "com.apple.mobilenotes"})
     await server.call_tool("screenshot", {})
-    frames.append(jpeg_of(0))
+    frames.append(jpeg_with_block(at=(300, 200)))
 
     with pytest.raises(ToolError, match="SCREEN_CHANGED"):
-        await server.call_tool("tap", {"x": 60, "y": 400})
+        await server.call_tool("tap", {"x": 300, "y": 200})
+    await server.call_tool("tap", {"x": 60, "y": 700})
 
-    assert "hid" not in window.sent
+    assert window.sent.count("hid") == 1
+
+
+def test_bluetooth_settings_and_pairing_prompts_are_screens_the_agent_leaves_alone():
+    def screen(*captions):
+        return navigation_screen([{"text": c} for c in captions], set())
+
+    assert screen("Bluetooth 페어링 요청", "취소") == "Bluetooth settings"
+    assert screen("Pair", "Cancel") == "Bluetooth settings"
+    assert screen("dnp-jidohyun의 MacBook Pro", "이 기기 지우기") == "Bluetooth settings"
+    assert screen("Forget This Device", "Disconnect") == "Bluetooth settings"
+    assert screen("Wi-Fi", "Bluetooth", "셀룰러", "개인용 핫스팟") is None

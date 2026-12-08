@@ -75,15 +75,21 @@ ASSISTIVE_TOUCH_MENU_LABELS: tuple[str, ...] = (
     "알림 센터", "제어 센터", "앱 전환기", "notification center", "control center", "app switcher",
 )
 # Pairing a Bluetooth device is the person's job: the agent never acts on the device list or a prompt.
-BLUETOOTH_LIST_LABELS: tuple[str, ...] = ("나의 기기", "다른 기기", "my devices", "other devices")
-BLUETOOTH_PROMPT_LABELS: tuple[str, ...] = ("연결 요청", "pairing request", "블루투스 페어링", "bluetooth pairing")
+# Pairing, unpairing or switching Bluetooth off is the person's job: unpairing this Mac would also cut
+# off the person's own input from the window. Exact captions first, then text found inside a caption.
+BLUETOOTH_CAPTIONS: tuple[str, ...] = ("나의 기기", "다른 기기", "my devices", "other devices", "페어링", "pair")
+BLUETOOTH_TEXT: tuple[str, ...] = (
+    "페어링 요청", "연결 요청", "pairing request", "bluetooth pairing",
+    "이 기기 지우기", "forget this device", "연결 해제", "disconnect",
+    "bluetooth 설정이 열려 있는 동안", "now discoverable as", "액세서리에 연결", "connect to accessories",
+)
 SEARCH_SCREEN_LABELS: tuple[str, ...] = ("Siri 제안", "Siri 추천", "Siri Suggestions", "앱 보관함", "App Library")
 HOME_SCREEN_NAMES = 4
 
 
 def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> str | None:
     """What the screen is when it is one the agent must not act on: the home screen, a search screen,
-    a prompt to open another app, the AssistiveTouch menu, or a Bluetooth device list or prompt."""
+    a prompt to open another app, the AssistiveTouch menu, or Bluetooth settings or a pairing prompt."""
     captions = [str(item["text"]).strip() for item in texts]
     if sum(caption.lower() in installed for caption in captions) >= HOME_SCREEN_NAMES:
         return "home screen"
@@ -93,17 +99,22 @@ def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> s
         return "prompt to open another app"
     if sum(caption.lower() in ASSISTIVE_TOUCH_MENU_LABELS for caption in captions) >= 2:
         return "AssistiveTouch menu"
-    if any(caption.lower() in BLUETOOTH_LIST_LABELS for caption in captions):
-        return "Bluetooth device list"
-    if any(label in caption.lower() for caption in captions for label in BLUETOOTH_PROMPT_LABELS):
-        return "Bluetooth pairing prompt"
+    if any(caption.lower() in BLUETOOTH_CAPTIONS for caption in captions) or any(
+        text in caption.lower() for caption in captions for text in BLUETOOTH_TEXT
+    ):
+        return "Bluetooth settings"
     return None
 
 
 FINGERPRINT_SIZE = (24, 52)
 # Measured on real captures: the same screen with a moved pointer, a new clock and a typed line differs
-# in at most 20 of 1248 cells, two different screens in at least 125.
+# in at most 20 of 1248 cells, two different screens in at least 125; a dark-mode alert over the
+# Bluetooth page against the page alone, 243.
 CHANGED_CELLS = 0.03
+CELL_CHANGED = 24
+# Around the tap, a toggle flipping or a row's text changing is too small for the whole-screen count,
+# so the 3x3 cells there must all hold; this per-cell bar is high enough for a blinking text cursor.
+TAP_CELL_CHANGED = 40
 
 
 def screen_fingerprint(jpeg: bytes) -> bytes:
@@ -112,7 +123,20 @@ def screen_fingerprint(jpeg: bytes) -> bytes:
         return frame.convert("L").resize(FINGERPRINT_SIZE, Image.Resampling.BOX).tobytes()
 
 
-def same_screen(a: bytes, b: bytes) -> bool:
-    """Whether two fingerprints show the same screen, allowing the pointer dot and the clock to move."""
-    changed = sum(abs(x - y) > 24 for x, y in zip(a, b, strict=True))
-    return changed <= CHANGED_CELLS * len(a)
+def same_screen(a: bytes, b: bytes, tap: tuple[float, float] | None = None, screen: tuple[int, int] = (1, 1)) -> bool:
+    """Whether two fingerprints show the same screen, allowing the pointer dot and the clock to move,
+    and, with a tap point in screen points, nothing changed right where the tap lands."""
+    changed = sum(abs(x - y) > CELL_CHANGED for x, y in zip(a, b, strict=True))
+    if changed > CHANGED_CELLS * len(a):
+        return False
+    if tap is None:
+        return True
+    columns, rows = FINGERPRINT_SIZE
+    column = min(int(tap[0] / screen[0] * columns), columns - 1)
+    row = min(int(tap[1] / screen[1] * rows), rows - 1)
+    near = [
+        r * columns + c
+        for r in range(max(row - 1, 0), min(row + 2, rows))
+        for c in range(max(column - 1, 0), min(column + 2, columns))
+    ]
+    return all(abs(a[i] - b[i]) <= TAP_CELL_CHANGED for i in near)

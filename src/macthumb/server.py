@@ -39,7 +39,9 @@ AFTER_TAP_SETTLE = 0.8
 
 INSTRUCTIONS = (
     "Controls the user's real iPhone. Call screenshot to see the screen and ui_tree to read its labels. "
-    "Screenshot images are sized in screen points; tap takes coordinates from that image."
+    "Screenshot images are sized in screen points; tap takes coordinates from that image. "
+    "With Bluetooth input, take a screenshot (or ui_tree) right before every tap or typing: macthumb "
+    "refuses to act on a screen that differs from the one you last looked at."
 )
 
 T = TypeVar("T")
@@ -161,7 +163,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 tree = await call(service.ax_elements(max_elements=max_elements))
                 elements = [{"label": item.get("label"), "role": item.get("role")} for item in tree["elements"]]
             else:
-                found = (await read_screen())[:max_elements]
+                found = (await read_screen(remember=True))[:max_elements]
                 elements = [{"label": t["text"], "role": "text", "x": round(t["x"]), "y": round(t["y"])} for t in found]
         return {"count": len(elements), "elements": elements}
 
@@ -212,19 +214,21 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         blocked = (names, installed)
         return blocked
 
-    async def read_screen() -> list[dict[str, Any]]:
+    async def read_screen(remember: bool = False) -> list[dict[str, Any]]:
         # Bluetooth input reads the screen as text, never through accessibility, which moves focus.
         jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
+        if remember:
+            mirror.seen_screen = screen_fingerprint(jpeg)
         return await mirror.read_text(jpeg)
 
-    async def confirm_screen_unchanged() -> None:
+    async def confirm_screen_unchanged(tap: tuple[float, float] | None = None) -> None:
         """Right before a Bluetooth press: a fresh capture must still show the screen the agent decided on.
         The tap lands wherever the pointer is on whatever screen is up, so a screen that changed since
         the agent's last screenshot (a page the app restored, a dialog) refuses the press."""
         if mirror.seen_screen is None:
             raise ToolError("SCREEN_NOT_SEEN: take a screenshot first; macthumb taps only on a screen the agent has seen.")
         jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
-        if not same_screen(mirror.seen_screen, screen_fingerprint(jpeg)):
+        if not same_screen(mirror.seen_screen, screen_fingerprint(jpeg), tap, mirror.screen):
             raise ToolError("SCREEN_CHANGED: the screen is not the one in your last screenshot. Take a new screenshot first.")
 
     def navigation_refusal(why: str) -> str:
@@ -295,7 +299,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 await call(service.act("tap", x=x, y=y, coord_space="point"))
             else:
                 steps = hid.tap(x, y, await screen_points())
-                await confirm_screen_unchanged()
+                await confirm_screen_unchanged((x, y))
                 # A link, a share sheet or a banner can take a tap into another app, and Bluetooth
                 # cannot tell which app is in front, so the screen is read again right away. A tap
                 # that failed or was cancelled may still have landed, so it locks too.
@@ -348,9 +352,9 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                     f"BLOCKED_SENSITIVE_APP: the text names {named!r}. "
                     "macthumb does not open or use banking, payment, wallet, authenticator or password apps."
                 )
+            await confirm_screen_unchanged()
             if keyboard is not None:
                 mirror.korean = current
-            await confirm_screen_unchanged()
             sending = mirror.bluetooth == "ready"
             try:
                 try:
