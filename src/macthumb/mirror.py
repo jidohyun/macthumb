@@ -88,6 +88,8 @@ class Mirror:
         self._app_pid: int | None = None
         self._stale_until = 0.0
         self._text_ready = False
+        # The last screen the agent looked at, as a fingerprint: a tap must land on that same screen.
+        self.seen_screen: bytes | None = None
         # With Bluetooth input the agent acts only inside an app it opened with open_app: the lock is
         # on at the start, after home, and after the person taps in the window.
         self.navigation_locked = bluetooth is not None

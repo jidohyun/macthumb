@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import io
+
 from collections.abc import Iterable
 from typing import Any
+
+from PIL import Image
 
 from agent_iphone.policy import DEFAULT_BLOCKED_BUNDLE_PREFIXES
 
@@ -70,13 +74,16 @@ OPEN_ELSEWHERE_LABELS: tuple[str, ...] = ("에서 열기", "에서 열겠습니�
 ASSISTIVE_TOUCH_MENU_LABELS: tuple[str, ...] = (
     "알림 센터", "제어 센터", "앱 전환기", "notification center", "control center", "app switcher",
 )
+# Pairing a Bluetooth device is the person's job: the agent never acts on the device list or a prompt.
+BLUETOOTH_LIST_LABELS: tuple[str, ...] = ("나의 기기", "다른 기기", "my devices", "other devices")
+BLUETOOTH_PROMPT_LABELS: tuple[str, ...] = ("연결 요청", "pairing request", "블루투스 페어링", "bluetooth pairing")
 SEARCH_SCREEN_LABELS: tuple[str, ...] = ("Siri 제안", "Siri 추천", "Siri Suggestions", "앱 보관함", "App Library")
 HOME_SCREEN_NAMES = 4
 
 
 def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> str | None:
     """What the screen is when it is one the agent must not act on: the home screen, a search screen,
-    a prompt to open another app, or the AssistiveTouch menu."""
+    a prompt to open another app, the AssistiveTouch menu, or a Bluetooth device list or prompt."""
     captions = [str(item["text"]).strip() for item in texts]
     if sum(caption.lower() in installed for caption in captions) >= HOME_SCREEN_NAMES:
         return "home screen"
@@ -86,4 +93,26 @@ def navigation_screen(texts: Iterable[dict[str, Any]], installed: set[str]) -> s
         return "prompt to open another app"
     if sum(caption.lower() in ASSISTIVE_TOUCH_MENU_LABELS for caption in captions) >= 2:
         return "AssistiveTouch menu"
+    if any(caption.lower() in BLUETOOTH_LIST_LABELS for caption in captions):
+        return "Bluetooth device list"
+    if any(label in caption.lower() for caption in captions for label in BLUETOOTH_PROMPT_LABELS):
+        return "Bluetooth pairing prompt"
     return None
+
+
+FINGERPRINT_SIZE = (24, 52)
+# Measured on real captures: the same screen with a moved pointer, a new clock and a typed line differs
+# in at most 20 of 1248 cells, two different screens in at least 125.
+CHANGED_CELLS = 0.03
+
+
+def screen_fingerprint(jpeg: bytes) -> bytes:
+    """A small grayscale copy of a screenshot, enough to tell one screen from another."""
+    with Image.open(io.BytesIO(jpeg)) as frame:
+        return frame.convert("L").resize(FINGERPRINT_SIZE, Image.Resampling.BOX).tobytes()
+
+
+def same_screen(a: bytes, b: bytes) -> bool:
+    """Whether two fingerprints show the same screen, allowing the pointer dot and the clock to move."""
+    changed = sum(abs(x - y) > 24 for x, y in zip(a, b, strict=True))
+    return changed <= CHANGED_CELLS * len(a)

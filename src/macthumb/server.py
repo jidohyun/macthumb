@@ -20,7 +20,14 @@ from PIL import Image as PILImage
 from macthumb import hid
 from macthumb.link import Link, Route
 from macthumb.mirror import Mirror
-from macthumb.safety import BLOCKED_BUNDLE_PREFIXES, blocked_app_text, navigation_screen, sensitive_label
+from macthumb.safety import (
+    BLOCKED_BUNDLE_PREFIXES,
+    blocked_app_text,
+    navigation_screen,
+    same_screen,
+    screen_fingerprint,
+    sensitive_label,
+)
 
 log = logging.getLogger(__name__)
 
@@ -142,6 +149,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         """Capture the iPhone screen as a JPEG sized in screen points."""
         async with mirror.step("screenshot", control=False):
             jpeg, size = await mirror.guard(capture_jpeg(service))
+            mirror.seen_screen = screen_fingerprint(jpeg)
         return [Image(data=jpeg, format="jpeg"), f"{size[0]}x{size[1]} points"]
 
     @server.tool()
@@ -208,6 +216,16 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
         # Bluetooth input reads the screen as text, never through accessibility, which moves focus.
         jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
         return await mirror.read_text(jpeg)
+
+    async def confirm_screen_unchanged() -> None:
+        """Right before a Bluetooth press: a fresh capture must still show the screen the agent decided on.
+        The tap lands wherever the pointer is on whatever screen is up, so a screen that changed since
+        the agent's last screenshot (a page the app restored, a dialog) refuses the press."""
+        if mirror.seen_screen is None:
+            raise ToolError("SCREEN_NOT_SEEN: take a screenshot first; macthumb taps only on a screen the agent has seen.")
+        jpeg, mirror.screen = await mirror.guard(capture_jpeg(service))
+        if not same_screen(mirror.seen_screen, screen_fingerprint(jpeg)):
+            raise ToolError("SCREEN_CHANGED: the screen is not the one in your last screenshot. Take a new screenshot first.")
 
     def navigation_refusal(why: str) -> str:
         return (
@@ -277,6 +295,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 await call(service.act("tap", x=x, y=y, coord_space="point"))
             else:
                 steps = hid.tap(x, y, await screen_points())
+                await confirm_screen_unchanged()
                 # A link, a share sheet or a banner can take a tap into another app, and Bluetooth
                 # cannot tell which app is in front, so the screen is read again right away. A tap
                 # that failed or was cancelled may still have landed, so it locks too.
@@ -331,6 +350,7 @@ def build_server(service: PhoneAgentService, mirror: Mirror | None = None, link:
                 )
             if keyboard is not None:
                 mirror.korean = current
+            await confirm_screen_unchanged()
             sending = mirror.bluetooth == "ready"
             try:
                 try:
