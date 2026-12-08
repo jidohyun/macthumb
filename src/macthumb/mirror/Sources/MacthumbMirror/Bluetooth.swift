@@ -249,6 +249,8 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
     private var paging = false
     private var sequence = 0
     private var running = false
+    private var attempt = 0
+    static let connectLimit: TimeInterval = 15
     private var pointerAt: [UInt8] = [0, 0, 0, 0]
 
     init(target: String) {
@@ -304,6 +306,15 @@ final class BluetoothInput: NSObject, CBCentralManagerDelegate, IOBluetoothL2CAP
         }
         paging = true
         state = .connecting
+        attempt += 1
+        let mine = attempt
+        // An L2CAP open the phone refuses can fail without any callback, which would leave the link
+        // connecting for good; an attempt that is not ready in time starts over.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectLimit) { [weak self] in
+            guard let self, mine == self.attempt, self.state == .connecting else { return }
+            self.paging = false
+            self.giveUp()
+        }
         if device.openConnection(self, withPageTimeout: 0x2000, authenticationRequired: false) != kIOReturnSuccess {
             paging = false
             state = .waiting
