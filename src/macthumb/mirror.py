@@ -41,8 +41,9 @@ CANCEL_LIMIT = 1.0
 SIGNING_NAME = "macthumb local signing"
 SIGNING_KEYCHAIN = CACHE_DIR / "signing" / "macthumb.keychain-db"
 PERSON_INPUT_STALE = 1.0
-# Text recognition is warmed up at launch; a read that races that warm-up can take ~12 s.
-READ_LIMIT = 30
+# Text recognition warms up at launch; a read that races that warm-up can take ~12 s.
+READ_LIMIT = 10
+READ_LIMIT_WARMING = 30
 
 DISCONNECTED = (
     "DEVICE_DISCONNECTED: the iPhone is not reachable: it is not plugged in by USB and was not found on Wi-Fi. "
@@ -86,6 +87,7 @@ class Mirror:
         self._target = bluetooth
         self._app_pid: int | None = None
         self._stale_until = 0.0
+        self._text_ready = False
         # With Bluetooth input the agent acts only inside an app it opened with open_app: the lock is
         # on at the start, after home, and after the person taps in the window.
         self.navigation_locked = bluetooth is not None
@@ -116,6 +118,8 @@ class Mirror:
             reply = self._replies.get(message.get("id", -1))
             if reply is not None and not reply.done():
                 reply.set_result(message)
+        elif kind == "text-ready":
+            self._text_ready = True
         elif kind == "hello":
             self._app_pid = int(message.get("pid", 0)) or None
         elif kind in ("tap", "key"):
@@ -155,7 +159,8 @@ class Mirror:
 
     async def read_text(self, jpeg: bytes) -> list[dict[str, Any]]:
         """Text the app recognizes on the screenshot `jpeg`, each with its center in the image's units."""
-        reply = await self._request({"type": "read", "jpeg": base64.b64encode(jpeg).decode()}, READ_LIMIT)
+        limit = READ_LIMIT if self._text_ready else READ_LIMIT_WARMING
+        reply = await self._request({"type": "read", "jpeg": base64.b64encode(jpeg).decode()}, limit)
         if reply.get("error"):
             raise ToolError(f"SCREEN_UNREADABLE: {reply['error']}")
         return list(reply["items"])

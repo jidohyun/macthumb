@@ -8,7 +8,7 @@ import CoreBluetooth
 //                  phone {link: "usb" | "wifi" | null when the phone cannot be reached}
 //                  with --bluetooth: hid {id, reports: [[hex report, ms to wait after it]]}, connect, cancel
 //                  read {id, jpeg}: the text on that screenshot, for the Bluetooth guard rails
-//   app -> server: hello {pid}, pause, resume
+//   app -> server: hello {pid}, pause, resume, text-ready (text recognition warmed up)
 //                  with --bluetooth: bluetooth {state}, hid-done {id, error or null},
 //                  and what the person does on the phone screen: tap {x, y in points}, key {code, modifiers}
 //                  texts {id, items: [{text, x, y}]} or {id, error}
@@ -545,7 +545,7 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.render()
             }
             bluetooth.start()
-            warmUpTextRecognition()
+            warmUpTextRecognition { [weak self] in self?.link.send(["type": "text-ready"]) }
             window.makeFirstResponder(phone)
         }
         render()
