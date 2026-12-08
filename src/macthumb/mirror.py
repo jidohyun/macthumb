@@ -41,6 +41,8 @@ CANCEL_LIMIT = 1.0
 SIGNING_NAME = "macthumb local signing"
 SIGNING_KEYCHAIN = CACHE_DIR / "signing" / "macthumb.keychain-db"
 PERSON_INPUT_STALE = 1.0
+# Text recognition is warmed up at launch; a read that races that warm-up can take ~12 s.
+READ_LIMIT = 30
 
 DISCONNECTED = (
     "DEVICE_DISCONNECTED: the iPhone is not reachable: it is not plugged in by USB and was not found on Wi-Fi. "
@@ -153,7 +155,7 @@ class Mirror:
 
     async def read_text(self, jpeg: bytes) -> list[dict[str, Any]]:
         """Text the app recognizes on the screenshot `jpeg`, each with its center in the image's units."""
-        reply = await self._request({"type": "read", "jpeg": base64.b64encode(jpeg).decode()}, 10)
+        reply = await self._request({"type": "read", "jpeg": base64.b64encode(jpeg).decode()}, READ_LIMIT)
         if reply.get("error"):
             raise ToolError(f"SCREEN_UNREADABLE: {reply['error']}")
         return list(reply["items"])

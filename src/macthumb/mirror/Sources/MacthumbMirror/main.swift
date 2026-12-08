@@ -545,6 +545,7 @@ final class MirrorApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.render()
             }
             bluetooth.start()
+            warmUpTextRecognition()
             window.makeFirstResponder(phone)
         }
         render()
